@@ -47,6 +47,10 @@ class RawSignal:
     niche: Optional[str] = None       # Niche this was collected for
     platform_trust: float = 0.75      # Trust weight from config.PLATFORM_TRUST
     raw_data: dict = field(default_factory=dict)  # Original API response
+    # Where the data came from: "live" (fetched this run), "live_cached" (a real
+    # earlier fetch re-served within its refresh window). Scrapers must never
+    # emit generated placeholder signals.
+    provenance: str = "live"
 
     @property
     def full_text(self) -> str:
@@ -81,6 +85,7 @@ class RawSignal:
             "scraped_at": self.scraped_at.isoformat(),
             "niche": self.niche,
             "platform_trust": self.platform_trust,
+            "provenance": self.provenance,
         }
 
 

@@ -641,7 +641,6 @@ class NLPProcessor:
                 # Only attach URL if this signal CONTRIBUTED content
                 if (signal.url
                     and signal.url not in relevant_urls
-                    and not signal.url.startswith('https://www.instagram.com/reel/')
                     and len(relevant_urls) < 8):
                     relevant_urls.append(signal.url)
 

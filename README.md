@@ -152,7 +152,7 @@ veloci/
 │   ├── google_trends_scraper.py   ← pytrends (realtime + related rising)
 │   ├── twitter_scraper.py         ← Tweepy v2 (velocity-aware)
 │   ├── news_scraper.py            ← RSS + NewsAPI + GDELT
-│   └── instagram_scraper.py       ← Apify (proxy-based, ToS-safe)
+│   └── instagram_scraper.py       ← Apify, live-only (no fallback data)
 │
 ├── pipeline/
 │   ├── nlp_processor.py           ← Embed → DBSCAN → TF-IDF → VADER
@@ -204,7 +204,7 @@ TWITTER_BEARER_TOKEN=your_token   # developer.twitter.com → bearer token
 
 NEWS_API_KEY=your_key             # newsapi.org → free (100 req/day)
 
-APIFY_TOKEN=your_token            # console.apify.com → for Instagram (optional)
+APIFY_TOKEN=your_token            # console.apify.com → required for any Instagram data
 ```
 
 > Google Trends and GDELT need **no keys** — they just work.
@@ -322,7 +322,7 @@ The system is pre-configured for **3 niches × 4 channel angles = 12 channels**.
 | NewsAPI | 100 req/day | 6 req/cycle × 2 cycles max | **$0** |
 | Google Trends | Unofficial, ~30 req/hr | 5 req/cycle w/ 2.5s delay | **$0** |
 | GDELT | Open, no limit | 4 req/cycle | **$0** |
-| Instagram/Apify | ~5K reels/mo free credits | Optional, graceful fallback | **~$0–5** |
+| Instagram/Apify | ~5K reels/mo free credits | 1 run/niche per 48h, live-only | **~$0–5** |
 | **Total** | | | **≈ $0/month** |
 
 ---
@@ -397,7 +397,7 @@ What it runs:
 
 ## Known limitations (being honest)
 
-1. **Instagram Apify can hit credit limits** — The free tier gives ~$5/month in credits (~5K reels). The scraper falls back gracefully when the budget runs out; the rest of the pipeline keeps running.
+1. **Instagram Apify can hit credit limits** — The free tier gives ~$5/month in credits (~5K reels). There is no fallback data: when the budget runs out (or `APIFY_TOKEN` is missing) Instagram contributes **zero** signals and logs an error, and the rest of the pipeline keeps running. Runs are paced (`INSTAGRAM_REFRESH_HOURS`, default 48) so 3 niches fit in ~45 runs/month.
 
 2. **Twitter free tier is real** — 500K tweets/month sounds like a lot. At 100 results × 5 queries × 48 cycles/day you're at 240K/day. Scale down queries or move to Basic ($100/mo) if you hit the wall.
 

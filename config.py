@@ -273,6 +273,20 @@ GLOBAL_RSS_FEEDS = [
     "https://www.hindustantimes.com/feeds/rss/india-news/rssfeed.xml",
 ]
 
+# ─── INSTAGRAM (Apify, live-only — no fallback data) ──────────────────────────
+# Apify's free credits cover ~50 actor runs/month. 3 niches refreshed every 48h
+# = ~45 runs/month, which fits. Lower this only if you have paid Apify credits.
+INSTAGRAM_REFRESH_HOURS      = 48   # Min hours between Apify runs per niche
+# Hashtag pages surface a mix of recent and older popular posts, so Instagram
+# gets a wider freshness window than the global 24h. Tighten once you've seen
+# real post ages in the "dropped: stale" log line.
+INSTAGRAM_MAX_POST_AGE_HOURS = 72
+
+# Per-platform override of the aggregator's global 24h signal age limit.
+PLATFORM_MAX_AGE_HOURS = {
+    "instagram_reels": INSTAGRAM_MAX_POST_AGE_HOURS,
+}
+
 # ─── GOOGLE TRENDS ────────────────────────────────────────────────────────────
 GOOGLE_TRENDS_GEO      = ""          # "" = worldwide
 GOOGLE_TRENDS_TIMEFRAME = "now 1-d"  # Last 24h for maximum recency

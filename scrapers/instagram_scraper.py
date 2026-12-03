@@ -1,97 +1,76 @@
 """
 scrapers/instagram_scraper.py
 
-Instagram Reels trend scraper for VELOCI.
+Instagram Reels trend scraper for VELOCI — LIVE DATA ONLY.
 
-Fully autonomous, proxy-based scraping via Apify — no human interaction needed.
-All requests run through Apify's residential proxy network, which makes the
-scraping anonymous and avoids Instagram's rate limits and geo-blocking.
+This scraper returns real posts fetched from Instagram through Apify, or it
+returns nothing. There is no cached corpus, no hashtag-page scrape and no seed
+placeholder: if live data cannot be had, the scraper says so loudly in the log
+and yields an empty list, so a fabricated "trend" can never enter the pipeline.
 
-Three operational modes:
-  1. Apify Hashtag Search (primary) — Runs apify~instagram-scraper
-     actor to fetch reels by niche-specific hashtags. Rich data: likes,
-     views, comments, captions, hashtags, duration.
-  2. Hashtag Web Explorer (secondary) — Lightweight fallback using
-     Instagram's public hashtag endpoints.
-  3. Seed Corpus (fallback) — Ensures the pipeline never has zero IG signals.
+How a scrape works
+  1. Pick a rotating batch of niche hashtags (so repeated runs cover the whole
+     hashtag list instead of re-fetching the same top posts).
+  2. Run the Apify actor once for that batch and poll until it finishes.
+  3. Keep only items that are verifiably real and datable: a valid Instagram
+     post URL, a parseable timestamp inside the freshness window, and a caption.
+  4. Map them to RawSignal with provenance="live".
 
-NO Playwright. NO browser. NO login. NO VPN. NO manual proxy config.
-Everything goes through Apify's infrastructure = fully anonymous.
+Free-tier economics (why there is a cache)
+  Apify's free credits cover roughly 50 actor runs a month. Running every 30
+  minutes for 3 niches would burn that in about 8 hours. So the raw items from a
+  successful run are kept on disk and re-served — with their ORIGINAL post
+  timestamps — until INSTAGRAM_REFRESH_HOURS has passed. Re-served items are
+  tagged provenance="live_cached". Nothing here is ever generated.
 
-Data mapping (Apify → RawSignal):
-  Apify Field           →  RawSignal Field
-  ─────────────────────────────────────────────────────
-  caption               →  title (first line) + body (rest)
-  likesCount            →  score
-  videoViewCount        →  views
-  videoPlayCount        →  views (fallback)
-  commentsCount         →  comments
-  hashtags (extracted)  →  hashtags[]
-  url / shortCode       →  url
-  timestamp             →  published_at
-  type                  →  raw_data.content_type
-  taggedUsers           →  raw_data.tagged_users / keywords boost
-  ownerUsername          →  raw_data.owner
-  childPosts            →  aggregated engagement (carousel support)
-  audioUrl              →  raw_data.audio_url (trending audio detection)
-  alt                   →  body supplement (accessibility text)
+Field mapping (Apify -> RawSignal)
+  caption -> title (first line) + body | likesCount -> score
+  videoViewCount / videoPlayCount -> views | commentsCount -> comments
+  hashtags + caption tags -> hashtags | timestamp -> published_at (required)
 
-Setup:
-  1. Get Apify API token: https://console.apify.com/account/integrations
-  2. Add to .env: APIFY_TOKEN=apify_api_xxxxx
+Setup: add APIFY_TOKEN=apify_api_xxxxx to .env (console.apify.com -> Integrations).
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import re
-from datetime import datetime, timezone
-from typing import List, Dict, Optional, Set
+import tempfile
+from datetime import datetime, timedelta, timezone
+from typing import Dict, List, Optional, Set, Tuple
 
-import json as _json
 import httpx
 from loguru import logger
 
-from config import PLATFORM_TRUST, NICHES
+from config import (
+    APIFY_TOKEN,
+    INSTAGRAM_MAX_POST_AGE_HOURS,
+    INSTAGRAM_REFRESH_HOURS,
+    PLATFORM_TRUST,
+)
 from scrapers.base import BaseScraper, RawSignal
 
-# ─── ENV ──────────────────────────────────────────────────────────────────────
-import os
-from dotenv import load_dotenv
-load_dotenv()
-
-APIFY_TOKEN = os.getenv("APIFY_TOKEN", "")
-
-# ─── APIFY ACTORS ────────────────────────────────────────────────────────────
-# Verified actor IDs from Apify Store (https://apify.com/store)
-# NOTE: Apify API uses ~ separator in URLs (not /)
-HASHTAG_ACTOR = "apify~instagram-scraper"          # General IG scraper (supports hashtag URLs)
-POST_ACTOR = "apify~instagram-reel-scraper"         # Reels-specific scraper
-
-# API endpoints
+# ─── APIFY ───────────────────────────────────────────────────────────────────
+# NOTE: the Apify REST API uses "~" (not "/") between user and actor name.
+HASHTAG_ACTOR = "apify~instagram-scraper"
 APIFY_BASE = "https://api.apify.com/v2"
 
-# ─── APIFY FREE TIER BUDGET ──────────────────────────────────────────────────
-# Free plan: $5/month platform credits
-# Instagram scraper: ~$0.05-0.10 per run (depending on results)
-# Budget: max 50 actor runs/month to stay well within free tier
-# That's ~1.6 runs/day, enough for 2-3 niche cycles
+# Free plan: ~$5/month platform credits. A run costs roughly $0.05-0.10.
 APIFY_MAX_RUNS_PER_MONTH = 50
-APIFY_RESULTS_PER_RUN = 20       # Keep low to save credits
-APIFY_MAX_HASHTAGS_PER_RUN = 6   # Max hashtags per actor run
-APIFY_BUDGET_FILE = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    ".apify_budget.json"
-)
+APIFY_RESULTS_PER_RUN = 20       # Per hashtag; keep low to save credits
+APIFY_MAX_HASHTAGS_PER_RUN = 6
+APIFY_POLL_INTERVAL_SECONDS = 10
+APIFY_POLL_ATTEMPTS = 18         # 180s max wait
 
-# ─── CACHED CORPUS (hardcoded Apify data for when live API is exhausted) ─────
-CORPUS_FILE = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "data", "instagram_corpus.json"
-)
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+APIFY_BUDGET_FILE = os.path.join(_ROOT, ".apify_budget.json")
+CACHE_FILE = os.path.join(_ROOT, ".instagram_cache.json")
 
-# ─── EXPANDED NICHE HASHTAG CORPUS ──────────────────────────────────────────
-# Each niche has 15-25 targeted hashtags covering the full spectrum.
+# ─── QUERY HASHTAGS ──────────────────────────────────────────────────────────
+# These are search TERMS handed to Apify, not data. Scraped content never comes
+# from this list.
 INSTAGRAM_HASHTAG_CORPUS: Dict[str, List[str]] = {
     "tech_ai": [
         "artificialintelligence", "chatgpt", "tech", "coding",
@@ -120,18 +99,6 @@ INSTAGRAM_HASHTAG_CORPUS: Dict[str, List[str]] = {
         "entertainmentnews", "celebrity", "indianmemes",
         "marvelstudios", "netflixindia",
     ],
-    "education": [
-        "studytips", "edtech", "onlinelearning", "studymotivation",
-        "learnwithme", "upsc", "competitiveexams", "iit",
-        "studygram", "examprep", "learning", "knowledge",
-        "skilldevelopment", "coursera", "udemy",
-    ],
-    "health_fitness": [
-        "fitness", "gym", "workout", "yoga", "nutrition",
-        "healthylifestyle", "weightloss", "bodybuilding",
-        "mindfulness", "mentalhealth", "selfcare", "wellness",
-        "fitfam", "fitnessmotivation", "homeworkout",
-    ],
 }
 
 # Instagram-specific noise words to filter from hashtag analysis
@@ -144,81 +111,57 @@ INSTA_NOISE_TAGS = {
     "reelsinstagram", "repost",
 }
 
+# A real Instagram post URL: /p/, /reel/, /reels/ or /tv/ + shortcode.
+_POST_URL_RE = re.compile(
+    r"^https?://(?:www\.)?instagram\.com/(?:p|reel|reels|tv)/[A-Za-z0-9_-]{6,}/?(?:\?.*)?$"
+)
+_SHORTCODE_RE = re.compile(r"^[A-Za-z0-9_-]{6,}$")
+
+# Fields the mapper reads. Everything else (e.g. commenter data) is not kept.
+_KEEP_FIELDS = (
+    "caption", "alt", "url", "shortCode", "id", "type",
+    "likesCount", "commentsCount", "videoViewCount", "videoPlayCount",
+    "viewCount", "likes", "comments", "views", "hashtags",
+    "timestamp", "takenAtTimestamp", "date", "createdAt",
+    "ownerUsername", "ownerId", "audioUrl",
+)
+
 
 class InstagramScraper(BaseScraper):
-    """
-    Instagram Reels scraper — fully autonomous via Apify proxy infrastructure.
-    No browser, no login, no VPN, no manual config needed.
+    """Live-only Instagram Reels scraper (Apify). Returns [] when no live data."""
 
-    Free tier budget tracking:
-      - Max 50 actor runs/month ($5 free credits)
-      - 20 results per run, 6 hashtags per run
-      - Budget tracked in .apify_budget.json
-    """
-
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        token: Optional[str] = None,
+        budget_file: str = APIFY_BUDGET_FILE,
+        cache_file: str = CACHE_FILE,
+        refresh_hours: Optional[float] = None,
+        max_post_age_hours: Optional[float] = None,
+        poll_interval: float = APIFY_POLL_INTERVAL_SECONDS,
+    ):
         super().__init__(
             name="instagram_reels",
             trust_weight=PLATFORM_TRUST.get("instagram_reels", 0.73),
         )
-        self._apify_available = bool(APIFY_TOKEN and len(APIFY_TOKEN) > 10)
+        self._token = APIFY_TOKEN if token is None else token
+        self._budget_file = budget_file
+        self._cache_file = cache_file
+        self._refresh_hours = (
+            INSTAGRAM_REFRESH_HOURS if refresh_hours is None else refresh_hours
+        )
+        self._max_post_age_hours = (
+            INSTAGRAM_MAX_POST_AGE_HOURS
+            if max_post_age_hours is None else max_post_age_hours
+        )
+        self._poll_interval = poll_interval
         self._client: Optional[httpx.AsyncClient] = None
         self._budget = self._load_budget()
 
-    # ─── BUDGET TRACKING ──────────────────────────────────────────────────────
+    # ─── SMALL HELPERS ────────────────────────────────────────────────────────
 
-    @staticmethod
-    def _load_budget() -> dict:
-        """Load monthly Apify budget from disk."""
-        import json
-        try:
-            with open(APIFY_BUDGET_FILE, "r") as f:
-                data = json.load(f)
-            # Reset if month changed
-            current_month = datetime.now(timezone.utc).strftime("%Y-%m")
-            if data.get("month") != current_month:
-                return {"month": current_month, "runs": 0, "last_run": None}
-            return data
-        except (FileNotFoundError, json.JSONDecodeError):
-            return {
-                "month": datetime.now(timezone.utc).strftime("%Y-%m"),
-                "runs": 0,
-                "last_run": None,
-            }
-
-    def _save_budget(self):
-        """Save monthly Apify budget to disk."""
-        import json
-        try:
-            with open(APIFY_BUDGET_FILE, "w") as f:
-                json.dump(self._budget, f, indent=2, default=str)
-        except Exception as e:
-            logger.debug(f"[Instagram] Budget save failed: {e}")
-
-    def _can_use_apify(self) -> bool:
-        """Check if we're within our free tier budget."""
-        current_month = datetime.now(timezone.utc).strftime("%Y-%m")
-        if self._budget.get("month") != current_month:
-            self._budget = {"month": current_month, "runs": 0, "last_run": None}
-        runs_used = self._budget.get("runs", 0)
-        if runs_used >= APIFY_MAX_RUNS_PER_MONTH:
-            logger.warning(
-                f"[Instagram] Apify budget exhausted: {runs_used}/{APIFY_MAX_RUNS_PER_MONTH} "
-                f"runs this month. Using fallback."
-            )
-            return False
-        remaining = APIFY_MAX_RUNS_PER_MONTH - runs_used
-        logger.info(
-            f"[Instagram] Apify budget: {runs_used}/{APIFY_MAX_RUNS_PER_MONTH} "
-            f"runs used ({remaining} remaining)"
-        )
-        return True
-
-    def _record_apify_run(self):
-        """Record an Apify actor run against the monthly budget."""
-        self._budget["runs"] = self._budget.get("runs", 0) + 1
-        self._budget["last_run"] = datetime.now(timezone.utc).isoformat()
-        self._save_budget()
+    def _has_token(self) -> bool:
+        return bool(self._token and len(self._token) > 10)
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -231,384 +174,403 @@ class InstagramScraper(BaseScraper):
             )
         return self._client
 
+    @staticmethod
+    def _atomic_write_json(path: str, data: dict) -> None:
+        """Write JSON via temp file + rename so a crash can't corrupt state."""
+        directory = os.path.dirname(path) or "."
+        fd, tmp = tempfile.mkstemp(dir=directory, suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, default=str)
+            os.replace(tmp, path)
+        except Exception:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
+
+    # ─── BUDGET TRACKING ──────────────────────────────────────────────────────
+
+    def _load_budget(self) -> dict:
+        month = datetime.now(timezone.utc).strftime("%Y-%m")
+        try:
+            with open(self._budget_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if data.get("month") == month:
+                return data
+        except (OSError, json.JSONDecodeError):
+            pass
+        return {"month": month, "runs": 0, "last_run": None}
+
+    def _save_budget(self) -> None:
+        try:
+            self._atomic_write_json(self._budget_file, self._budget)
+        except Exception as e:
+            logger.warning(f"[Instagram] Could not save Apify budget file: {e}")
+
+    def _budget_check(self) -> Tuple[bool, str]:
+        """Return (can_run, reason). Resets the counter when the month rolls."""
+        month = datetime.now(timezone.utc).strftime("%Y-%m")
+        if self._budget.get("month") != month:
+            self._budget = {"month": month, "runs": 0, "last_run": None}
+        used = int(self._budget.get("runs", 0))
+        if used >= APIFY_MAX_RUNS_PER_MONTH:
+            return False, (
+                f"Apify monthly budget exhausted ({used}/{APIFY_MAX_RUNS_PER_MONTH} runs)"
+            )
+        return True, f"{used}/{APIFY_MAX_RUNS_PER_MONTH} runs used this month"
+
+    def _record_apify_run(self) -> None:
+        """Count a run as soon as it starts: Apify bills it even if it fails."""
+        self._budget["runs"] = int(self._budget.get("runs", 0)) + 1
+        self._budget["last_run"] = datetime.now(timezone.utc).isoformat()
+        self._save_budget()
+
+    # ─── ON-DISK CACHE OF REAL APIFY ITEMS ────────────────────────────────────
+
+    def _read_cache_file(self) -> dict:
+        try:
+            with open(self._cache_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def _cache_entry(self, niche: str) -> dict:
+        return self._read_cache_file().get("niches", {}).get(niche, {})
+
+    def _fresh_cached_items(self, niche: str) -> Optional[Tuple[List[dict], float]]:
+        """Return (items, age_hours) if a cached run is still within the refresh window."""
+        entry = self._cache_entry(niche)
+        fetched = entry.get("fetched_at")
+        items = entry.get("items")
+        if not fetched or not isinstance(items, list) or not items:
+            return None
+        try:
+            fetched_dt = datetime.fromisoformat(fetched)
+        except ValueError:
+            return None
+        age_h = (datetime.now(timezone.utc) - fetched_dt).total_seconds() / 3600
+        if age_h < 0 or age_h >= self._refresh_hours:
+            return None
+        return items, age_h
+
+    def _write_cache(self, niche: str, items: List[dict], next_offset: int) -> None:
+        data = self._read_cache_file()
+        data.setdefault("niches", {})[niche] = {
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "items": items,
+            "next_offset": next_offset,
+        }
+        try:
+            self._atomic_write_json(self._cache_file, data)
+        except Exception as e:
+            logger.warning(f"[Instagram] Could not write cache: {e}")
+
+    @staticmethod
+    def _trim_item(item: dict) -> dict:
+        """Keep only the fields we map; drops commenter data and large blobs."""
+        slim = {k: item[k] for k in _KEEP_FIELDS if k in item}
+        tagged = item.get("taggedUsers")
+        if isinstance(tagged, list):
+            slim["taggedUsers"] = [
+                {
+                    "username": tu.get("username", ""),
+                    "full_name": tu.get("full_name", ""),
+                    "is_verified": bool(tu.get("is_verified", False)),
+                }
+                for tu in tagged if isinstance(tu, dict) and tu.get("username")
+            ]
+        return slim
+
     # ─── HEALTH CHECK ─────────────────────────────────────────────────────────
 
     async def health_check(self) -> bool:
-        """Test if Instagram scraping is available."""
-        if self._apify_available:
-            try:
-                client = await self._get_client()
-                r = await client.get(
-                    f"{APIFY_BASE}/acts/{HASHTAG_ACTOR}",
-                    params={"token": APIFY_TOKEN},
-                )
-                if r.status_code == 200:
-                    budget_ok = self._can_use_apify()
-                    status = "proxy mode" if budget_ok else "budget exhausted, fallback"
-                    logger.info(f"[Instagram] Apify API health OK ({status})")
-                    return True
-                else:
-                    logger.warning(
-                        f"[Instagram] Apify API returned {r.status_code}, "
-                        f"falling back to hashtag explorer"
-                    )
-            except Exception as e:
-                logger.warning(f"[Instagram] Apify health check failed: {e}")
-
-        # Fallback always available via seed corpus
-        logger.info("[Instagram] Seed corpus fallback always available")
+        """True only if live data can actually be fetched right now."""
+        if not self._has_token():
+            logger.error("[Instagram] APIFY_TOKEN not set — Instagram is DISABLED (no fallback data)")
+            return False
+        try:
+            client = await self._get_client()
+            r = await client.get(
+                f"{APIFY_BASE}/acts/{HASHTAG_ACTOR}", params={"token": self._token}
+            )
+        except Exception as e:
+            logger.error(f"[Instagram] Apify unreachable: {e}")
+            return False
+        if r.status_code != 200:
+            logger.error(f"[Instagram] Apify returned HTTP {r.status_code} on health probe")
+            return False
+        ok, reason = self._budget_check()
+        if not ok:
+            logger.error(f"[Instagram] {reason} — no live Instagram data until next month")
+            return False
+        logger.info(f"[Instagram] Apify OK ({reason})")
         return True
 
-    # ─── MAIN SCRAPE ────────────────────────────────────────────────────────────
+    # ─── MAIN SCRAPE ──────────────────────────────────────────────────────────
 
     async def scrape(self, niche: str, niche_config: dict) -> List[RawSignal]:
-        """
-        Scrape Instagram for trend signals — fully autonomous.
-
-        Strategy (4-tier fallback chain):
-          1. Apify live hashtag scraper (proxy-based, anonymous, rich data)
-          2. Cached corpus (real Apify data hardcoded from previous scrapes)
-          3. Hashtag web exploration (lightweight, no credits needed)
-          4. Seed signals (ensures pipeline never has zero IG data)
-        """
-        signals: List[RawSignal] = []
-
-        # Mode 1: Apify live proxy scrape (autonomous, anonymous, budget-tracked)
-        if self._apify_available and self._can_use_apify():
-            try:
-                apify_signals = await self._scrape_via_apify(niche, niche_config)
-                signals.extend(apify_signals)
-                logger.info(
-                    f"[Instagram] Apify live: {len(apify_signals)} signals for {niche}"
-                )
-            except Exception as e:
-                logger.warning(f"[Instagram] Apify live scrape failed: {e}")
-
-        # Mode 2: Cached corpus — real Apify data from previous scrapes
-        #         Used when Apify budget/monthly limit is exhausted.
-        #         Contains real engagement data, hashtags, tagged users.
-        if len(signals) < 5:
-            try:
-                corpus_signals = self._load_corpus_signals(niche)
-                signals.extend(corpus_signals)
-                if corpus_signals:
-                    logger.info(
-                        f"[Instagram] Cached corpus: {len(corpus_signals)} "
-                        f"signals for {niche}"
-                    )
-            except Exception as e:
-                logger.warning(f"[Instagram] Corpus load failed: {e}")
-
-        # Mode 3: Hashtag web exploration (no credits needed)
-        if len(signals) < 5:
-            try:
-                hashtag_signals = await self._scrape_hashtag_explore(
-                    niche, niche_config
-                )
-                signals.extend(hashtag_signals)
-                logger.info(
-                    f"[Instagram] Hashtag explorer: {len(hashtag_signals)} signals"
-                )
-            except Exception as e:
-                logger.warning(f"[Instagram] Hashtag explore failed: {e}")
-
-        # Mode 4: Seed signals from expanded hashtag corpus
-        if len(signals) < 3:
-            seed_signals = self._generate_seed_signals(niche, niche_config)
-            signals.extend(seed_signals)
-
-        return signals
-
-    # ─── CACHED CORPUS LOADER ────────────────────────────────────────────────
-
-    def _load_corpus_signals(self, niche: str) -> List[RawSignal]:
-        """
-        Load real Instagram data from the cached Apify corpus file.
-        
-        This uses data extracted from actual Apify scrapes (hardcoded).
-        When the Apify live API is rate-limited or budget-exhausted,
-        this provides real engagement metrics, hashtags, tagged users,
-        and captions instead of empty seed signals.
-        
-        Items are filtered by niche_tags to only return relevant posts.
-        Each item is run through the same _apify_item_to_signal mapper
-        used for live API results, ensuring identical signal quality.
-        """
-        if not os.path.exists(CORPUS_FILE):
-            logger.debug("[Instagram] Corpus file not found, skipping")
+        """Return live Instagram signals for the niche, or [] (never fabricated)."""
+        if not self._has_token():
+            logger.error(
+                f"[Instagram] No APIFY_TOKEN — returning 0 signals for {niche} (no fallback data)"
+            )
             return []
 
-        try:
-            with open(CORPUS_FILE, "r", encoding="utf-8") as f:
-                corpus = _json.load(f)
-        except (OSError, _json.JSONDecodeError) as e:
-            logger.warning(f"[Instagram] Corpus parse error: {e}")
-            return []
+        cached = self._fresh_cached_items(niche)
+        if cached:
+            items, age_h = cached
+            provenance, cache_age = "live_cached", round(age_h, 1)
+            logger.info(
+                f"[Instagram] {niche}: re-using live Apify run from {age_h:.1f}h ago "
+                f"(refresh every {self._refresh_hours}h)"
+            )
+        else:
+            can_run, reason = self._budget_check()
+            if not can_run:
+                logger.error(f"[Instagram] {niche}: 0 signals — {reason}")
+                return []
+            items = await self._fetch_live(niche, niche_config)
+            provenance, cache_age = "live", 0.0
+            if not items:
+                logger.error(f"[Instagram] {niche}: Apify returned no usable items — 0 signals")
+                return []
 
-        if not isinstance(corpus, list):
-            return []
-
-        # Filter items by niche_tags
-        niche_items = [
-            item for item in corpus
-            if niche in item.get("niche_tags", [])
-        ]
-
-        if not niche_items:
-            logger.debug(f"[Instagram] No corpus items for niche={niche}")
-            return []
-
-        # Run through the same mapper as live Apify data
-        signals: List[RawSignal] = []
-        for item in niche_items:
-            signal = self._apify_item_to_signal(item, niche)
-            if signal:
-                # Mark as corpus-sourced in raw_data
-                signal.raw_data["source_type"] = "instagram_cached_corpus"
-                signals.append(signal)
-
+        signals, stats = self._items_to_signals(items, niche, provenance, cache_age)
         logger.info(
-            f"[Instagram] Corpus: {len(niche_items)} items matched niche={niche}, "
-            f"{len(signals)} valid signals"
+            f"[Instagram] {niche}: {len(signals)} live signals from {len(items)} items "
+            f"(dropped: {stats})"
         )
+        if not signals:
+            logger.warning(
+                f"[Instagram] {niche}: every item was filtered out — "
+                f"check INSTAGRAM_MAX_POST_AGE_HOURS={self._max_post_age_hours}"
+            )
         return signals
 
-    # ─── APIFY PROXY SCRAPE (PRIMARY) ────────────────────────────────────────
+    # ─── APIFY RUN ────────────────────────────────────────────────────────────
 
-    async def _scrape_via_apify(
-        self, niche: str, niche_config: dict
-    ) -> List[RawSignal]:
-        """
-        Primary autonomous scrape via Apify hashtag search.
-        
-        Builds hashtag explore URLs from our expanded corpus and sends them
-        to the Apify Instagram scraper which runs through residential proxies.
-        No browser, no login, no credentials needed.
-        """
+    async def _fetch_live(self, niche: str, niche_config: dict) -> List[dict]:
+        """Run the Apify actor for one rotating hashtag batch. [] on any failure."""
         client = await self._get_client()
-        hashtags = self._get_niche_hashtags(niche, niche_config)
+        all_tags = self._get_niche_hashtags(niche, niche_config)
+        if not all_tags:
+            logger.error(f"[Instagram] {niche}: no hashtags configured")
+            return []
 
-        # Build hashtag explore URLs for Apify
-        hashtag_urls = [
-            f"https://www.instagram.com/explore/tags/{tag}/"
-            for tag in hashtags[:APIFY_MAX_HASHTAGS_PER_RUN]
-        ]
+        offset = int(self._cache_entry(niche).get("next_offset", 0)) % len(all_tags)
+        size = min(APIFY_MAX_HASHTAGS_PER_RUN, len(all_tags))
+        batch = [all_tags[(offset + i) % len(all_tags)] for i in range(size)]
+        next_offset = (offset + size) % len(all_tags)
 
         payload = {
-            "directUrls": hashtag_urls,
+            "directUrls": [f"https://www.instagram.com/explore/tags/{t}/" for t in batch],
             "resultsType": "posts",
             "resultsLimit": APIFY_RESULTS_PER_RUN,
             "searchType": "hashtag",
             "searchLimit": APIFY_RESULTS_PER_RUN,
         }
+        logger.info(f"[Instagram] {niche}: Apify run for #{', #'.join(batch)}")
 
-        logger.info(
-            f"[Instagram] Apify hashtag search: {len(hashtag_urls)} tags "
-            f"({', '.join(hashtags[:APIFY_MAX_HASHTAGS_PER_RUN])})"
-        )
-
-        run_url = f"{APIFY_BASE}/acts/{HASHTAG_ACTOR}/runs"
-        r = await client.post(
-            run_url,
-            params={"token": APIFY_TOKEN},
-            json=payload,
-        )
+        try:
+            r = await client.post(
+                f"{APIFY_BASE}/acts/{HASHTAG_ACTOR}/runs",
+                params={"token": self._token},
+                json=payload,
+            )
+        except Exception as e:
+            logger.error(f"[Instagram] {niche}: could not start Apify run: {e}")
+            return []
 
         if r.status_code not in (200, 201):
-            logger.warning(
-                f"[Instagram] Apify actor start failed ({r.status_code}): "
-                f"{r.text[:200]}"
+            logger.error(
+                f"[Instagram] {niche}: Apify run failed to start "
+                f"(HTTP {r.status_code}): {r.text[:200]}"
             )
             return []
 
-        run_data = r.json().get("data", {})
-        run_id = run_data.get("id")
-        dataset_id = run_data.get("defaultDatasetId")
-
-        if not dataset_id:
-            logger.warning("[Instagram] No dataset ID returned from Apify")
+        run = r.json().get("data", {})
+        run_id, dataset_id = run.get("id"), run.get("defaultDatasetId")
+        if not run_id or not dataset_id:
+            logger.error(f"[Instagram] {niche}: Apify response lacked run/dataset id")
             return []
-
-        logger.info(f"[Instagram] Apify run started: {run_id}")
-
-        # Poll for results
-        items = await self._poll_apify_results(client, run_id, dataset_id)
-        if not items:
-            logger.info("[Instagram] Apify returned 0 items")
-            return []
-
         self._record_apify_run()
-        logger.info(f"[Instagram] Apify returned {len(items)} raw items")
 
-        # Convert to signals
-        signals: List[RawSignal] = []
-        for item in items:
-            signal = self._apify_item_to_signal(item, niche)
-            if signal:
-                signals.append(signal)
-
-            # Also process childPosts (carousel items with their own engagement)
-            child_posts = item.get("childPosts", [])
-            if isinstance(child_posts, list):
-                for child in child_posts[:3]:  # Max 3 children per parent
-                    child_signal = self._apify_child_to_signal(child, item, niche)
-                    if child_signal:
-                        signals.append(child_signal)
-
-        logger.info(
-            f"[Instagram] Mapped {len(signals)} signals "
-            f"(incl. carousel children)"
-        )
-        return signals
+        raw_items = await self._poll_apify_results(client, run_id, dataset_id)
+        items = [self._trim_item(i) for i in raw_items if isinstance(i, dict)]
+        if items:
+            self._write_cache(niche, items, next_offset)
+        return items
 
     async def _poll_apify_results(
         self, client: httpx.AsyncClient, run_id: str, dataset_id: str
-    ) -> list:
-        """Poll Apify for run completion and fetch results."""
-        for attempt in range(18):  # 180s max wait
-            await asyncio.sleep(10)
+    ) -> List[dict]:
+        """Poll until the run finishes, then fetch its dataset."""
+        finished = False
+        for attempt in range(APIFY_POLL_ATTEMPTS):
+            await asyncio.sleep(self._poll_interval)
             try:
                 status_r = await client.get(
-                    f"{APIFY_BASE}/actor-runs/{run_id}",
-                    params={"token": APIFY_TOKEN},
+                    f"{APIFY_BASE}/actor-runs/{run_id}", params={"token": self._token}
                 )
-                if status_r.status_code == 200:
-                    status = status_r.json().get("data", {}).get("status", "")
-                    if status == "SUCCEEDED":
-                        logger.info(
-                            f"[Instagram] Apify run succeeded after {(attempt+1)*10}s"
-                        )
-                        break
-                    elif status in ("FAILED", "ABORTED", "TIMED-OUT"):
-                        logger.warning(f"[Instagram] Apify run status: {status}")
-                        return []
-                    else:
-                        logger.debug(
-                            f"[Instagram] Apify polling ({attempt+1}/18): {status}"
-                        )
             except Exception as e:
                 logger.debug(f"[Instagram] Poll error: {e}")
                 continue
+            if status_r.status_code != 200:
+                continue
+            status = status_r.json().get("data", {}).get("status", "")
+            if status == "SUCCEEDED":
+                finished = True
+                break
+            if status in ("FAILED", "ABORTED", "TIMED-OUT"):
+                logger.error(f"[Instagram] Apify run {run_id} ended as {status}")
+                return []
+        if not finished:
+            logger.warning(
+                f"[Instagram] Apify run {run_id} not finished after "
+                f"{APIFY_POLL_ATTEMPTS * self._poll_interval:.0f}s — reading partial dataset"
+            )
 
-        # Fetch results from dataset
         try:
             items_r = await client.get(
                 f"{APIFY_BASE}/datasets/{dataset_id}/items",
-                params={"token": APIFY_TOKEN, "format": "json", "limit": 150},
+                params={"token": self._token, "format": "json", "limit": 150},
             )
             if items_r.status_code == 200:
                 items = items_r.json()
                 return items if isinstance(items, list) else []
+            logger.error(f"[Instagram] Dataset fetch HTTP {items_r.status_code}")
         except Exception as e:
-            logger.warning(f"[Instagram] Failed to fetch results: {e}")
-
+            logger.error(f"[Instagram] Failed to fetch dataset: {e}")
         return []
 
-    # ─── FIELD MAPPING ───────────────────────────────────────────────────────
+    # ─── MAPPING + VALIDATION ─────────────────────────────────────────────────
+
+    @staticmethod
+    def _parse_timestamp(item: dict) -> Optional[datetime]:
+        """Return an aware-UTC datetime, or None if there is no valid timestamp."""
+        now = datetime.now(timezone.utc)
+        for field_name in ("timestamp", "takenAtTimestamp", "date", "createdAt"):
+            ts = item.get(field_name)
+            if not ts:
+                continue
+            try:
+                if isinstance(ts, (int, float)):
+                    if ts > 1e12:  # milliseconds
+                        ts = ts / 1000.0
+                    dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+                else:
+                    dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+                    dt = (
+                        dt.replace(tzinfo=timezone.utc)
+                        if dt.tzinfo is None else dt.astimezone(timezone.utc)
+                    )
+            except (ValueError, TypeError, OSError, OverflowError):
+                continue
+            if dt > now + timedelta(hours=1):  # Clock-skewed / bogus future date
+                continue
+            return dt
+        return None
+
+    @staticmethod
+    def _post_url(item: dict) -> Optional[str]:
+        """Return a validated real Instagram post URL, or None."""
+        url = (item.get("url") or "").strip()
+        if url:
+            return url if _POST_URL_RE.match(url) else None
+        shortcode = (item.get("shortCode") or "").strip()
+        if shortcode and _SHORTCODE_RE.match(shortcode):
+            return f"https://www.instagram.com/p/{shortcode}/"
+        return None
+
+    def _items_to_signals(
+        self,
+        items: List[dict],
+        niche: str,
+        provenance: str,
+        cache_age_hours: float,
+    ) -> Tuple[List[RawSignal], Dict[str, int]]:
+        """Validate and map Apify items. Items that can't be verified are dropped."""
+        now = datetime.now(timezone.utc)
+        cutoff = now - timedelta(hours=self._max_post_age_hours)
+        stats = {"bad_url": 0, "bad_timestamp": 0, "stale": 0, "no_text": 0}
+        signals: List[RawSignal] = []
+
+        for item in items:
+            url = self._post_url(item)
+            if not url:
+                stats["bad_url"] += 1
+                continue
+            published_at = self._parse_timestamp(item)
+            if published_at is None:
+                stats["bad_timestamp"] += 1
+                continue
+            if published_at < cutoff:
+                stats["stale"] += 1
+                continue
+            signal = self._apify_item_to_signal(
+                item, niche, url, published_at, provenance, cache_age_hours
+            )
+            if signal is None:
+                stats["no_text"] += 1
+                continue
+            signals.append(signal)
+
+        return signals, {k: v for k, v in stats.items() if v}
 
     def _apify_item_to_signal(
-        self, item: dict, niche: str
+        self,
+        item: dict,
+        niche: str,
+        url: str,
+        published_at: datetime,
+        provenance: str,
+        cache_age_hours: float,
     ) -> Optional[RawSignal]:
-        """
-        Convert a single Apify Instagram result to RawSignal.
-        
-        Handles the full Apify schema including:
-        - caption, likesCount, commentsCount, videoViewCount, videoPlayCount
-        - taggedUsers (verified accounts = authority signal)
-        - type (Image/Video), audioUrl, alt text
-        - ownerUsername, shortCode, timestamp
-        """
-        url = item.get("url", "") or ""
+        """Convert one validated Apify item to a RawSignal."""
         caption = item.get("caption", "") or ""
         alt_text = item.get("alt", "") or ""
-
-        # Construct URL from shortCode if missing
-        if not url:
-            shortcode = item.get("shortCode", "") or item.get("id", "")
-            if shortcode:
-                url = f"https://www.instagram.com/p/{shortcode}/"
-            else:
-                return None
-
-        if not caption and not alt_text:
+        text_source = caption or alt_text
+        if not text_source.strip():
             return None
 
-        # ── Extract hashtags ─────────────────────────────────────────────────
+        # ── Hashtags (explicit field + caption) ──────────────────────────────
         hashtags: List[str] = []
-
-        # From explicit hashtags field
         raw_hashtags = item.get("hashtags", [])
         if isinstance(raw_hashtags, list):
             for tag in raw_hashtags:
                 t = str(tag).strip().lower().strip("#")
-                if t and t not in INSTA_NOISE_TAGS and len(t) >= 3:
+                if t and t not in INSTA_NOISE_TAGS and len(t) >= 3 and t not in hashtags:
                     hashtags.append(t)
+        for tag in re.findall(r"#(\w{3,})", caption):
+            t = tag.lower()
+            if t not in INSTA_NOISE_TAGS and t not in hashtags:
+                hashtags.append(t)
 
-        # From caption text
-        caption_tags = re.findall(r"#(\w{3,})", caption)
-        for tag in caption_tags:
-            tag_lower = tag.lower()
-            if tag_lower not in INSTA_NOISE_TAGS and tag_lower not in hashtags:
-                hashtags.append(tag_lower)
-
-        # ── Engagement metrics ───────────────────────────────────────────────
+        # ── Engagement ───────────────────────────────────────────────────────
         likes = int(item.get("likesCount", 0) or item.get("likes", 0) or 0)
-        comments = int(
-            item.get("commentsCount", 0) or item.get("comments", 0) or 0
-        )
+        comments = int(item.get("commentsCount", 0) or item.get("comments", 0) or 0)
         views = int(
-            item.get("videoViewCount", 0)
-            or item.get("videoPlayCount", 0)
-            or item.get("viewCount", 0)
-            or item.get("views", 0)
-            or 0
+            item.get("videoViewCount", 0) or item.get("videoPlayCount", 0)
+            or item.get("viewCount", 0) or item.get("views", 0) or 0
         )
 
         # ── Tagged users (authority signal) ──────────────────────────────────
         tagged_users: List[dict] = []
         verified_tags: List[str] = []
-        raw_tagged = item.get("taggedUsers", [])
-        if isinstance(raw_tagged, list):
-            for tu in raw_tagged:
-                if isinstance(tu, dict):
-                    username = tu.get("username", "")
-                    is_verified = tu.get("is_verified", False)
-                    if username:
-                        tagged_users.append({
-                            "username": username,
-                            "full_name": tu.get("full_name", ""),
-                            "verified": is_verified,
-                        })
-                        if is_verified:
-                            verified_tags.append(username)
+        for tu in item.get("taggedUsers", []) or []:
+            if isinstance(tu, dict) and tu.get("username"):
+                verified = bool(tu.get("is_verified", False))
+                tagged_users.append({
+                    "username": tu["username"],
+                    "full_name": tu.get("full_name", ""),
+                    "verified": verified,
+                })
+                if verified:
+                    verified_tags.append(tu["username"])
 
-        # ── Content type ─────────────────────────────────────────────────────
-        content_type = item.get("type", "Unknown") or "Unknown"
-        audio_url = item.get("audioUrl", "") or ""
-        owner_username = item.get("ownerUsername", "") or ""
-        owner_id = item.get("ownerId", "") or ""
-
-        # ── Parse timestamp ──────────────────────────────────────────────────
-        published_at = None
-        for ts_field in ("timestamp", "takenAtTimestamp", "date", "createdAt"):
-            ts = item.get(ts_field)
-            if ts:
-                try:
-                    if isinstance(ts, (int, float)):
-                        published_at = datetime.fromtimestamp(ts, tz=timezone.utc)
-                    else:
-                        published_at = datetime.fromisoformat(
-                            str(ts).replace("Z", "+00:00")
-                        )
-                    break
-                except (ValueError, TypeError, OSError):
-                    continue
-
-        # ── Build title / body ───────────────────────────────────────────────
-        # Use caption first line as title, rest as body.
-        # Supplement with alt text if caption is empty.
-        text_source = caption or alt_text
-        lines = text_source.split("\n")
+        # ── Title / body ─────────────────────────────────────────────────────
+        lines = [ln for ln in text_source.split("\n") if ln.strip()]
         title_line = lines[0][:120] if lines else url
         body_parts = []
         if len(lines) > 1:
@@ -617,20 +579,16 @@ class InstagramScraper(BaseScraper):
             body_parts.append(f"[alt: {alt_text[:200]}]")
         body = " ".join(body_parts).strip()
 
-        # ── Engagement density score ─────────────────────────────────────────
-        engagement_density = likes + (comments * 5) + (views * 0.01)
-        # Boost if verified users are tagged (authority signal)
-        authority_boost = len(verified_tags) * 50
-        engagement_density += authority_boost
-
-        # ── Build keywords from hashtags + verified tags ─────────────────────
         keywords = list(hashtags[:10])
         for vt in verified_tags[:3]:
             if vt not in keywords:
                 keywords.append(vt)
 
+        engagement_density = likes + comments * 5 + views * 0.01 + len(verified_tags) * 50
+        audio_url = item.get("audioUrl", "") or ""
+
         return self._make_signal(
-            source_id=url.rstrip("/").split("/")[-1] or f"ig_{hash(url) % 100000}",
+            source_id=url.rstrip("/").split("/")[-1],
             url=url,
             title=title_line,
             body=body[:500],
@@ -641,233 +599,49 @@ class InstagramScraper(BaseScraper):
             comments=comments,
             published_at=published_at,
             niche=niche,
+            provenance=provenance,
             raw_data={
-                "source_type": "instagram_apify_proxy",
-                "content_type": content_type,
+                "source_type": "instagram_apify",
+                "cache_age_hours": cache_age_hours,
+                "content_type": item.get("type", "Unknown") or "Unknown",
                 "likes": likes,
                 "views": views,
                 "comments": comments,
                 "hashtag_count": len(hashtags),
                 "engagement_density": engagement_density,
-                "authority_boost": authority_boost,
-                "owner": owner_username,
-                "owner_id": owner_id,
+                "owner": item.get("ownerUsername", "") or "",
+                "owner_id": item.get("ownerId", "") or "",
                 "tagged_users": tagged_users[:10],
                 "verified_tags": verified_tags,
                 "has_audio": bool(audio_url),
-                "audio_url": audio_url[:200] if audio_url else "",
             },
         )
 
-    def _apify_child_to_signal(
-        self, child: dict, parent: dict, niche: str
-    ) -> Optional[RawSignal]:
-        """
-        Convert a childPost (carousel item) to a RawSignal.
-        
-        Carousel posts often have individual engagement data and tagged users.
-        We inherit the parent caption but use the child's own engagement.
-        """
-        child_url = child.get("url", "") or ""
-        if not child_url:
-            shortcode = child.get("shortCode", "")
-            if shortcode:
-                child_url = f"https://www.instagram.com/p/{shortcode}/"
-            else:
-                return None
+    # ─── HASHTAG SELECTION ────────────────────────────────────────────────────
 
-        # Inherit parent caption if child has none
-        caption = child.get("caption", "") or parent.get("caption", "") or ""
-        alt_text = child.get("alt", "") or ""
-        if not caption and not alt_text:
-            return None
+    def _get_niche_hashtags(self, niche: str, niche_config: dict) -> List[str]:
+        """Ordered, de-duplicated hashtag list: niche list, seed keywords, twitter queries."""
+        tags: List[str] = list(INSTAGRAM_HASHTAG_CORPUS.get(niche, []))
 
-        likes = int(child.get("likesCount", 0) or 0)
-        comments = int(child.get("commentsCount", 0) or 0)
-        views = int(
-            child.get("videoViewCount", 0)
-            or child.get("videoPlayCount", 0)
-            or 0
-        )
-
-        # Skip low-engagement carousel items
-        if likes == 0 and views == 0:
-            return None
-
-        # Extract hashtags from inherited caption
-        hashtags: List[str] = []
-        caption_tags = re.findall(r"#(\w{3,})", caption)
-        for tag in caption_tags:
-            tag_lower = tag.lower()
-            if tag_lower not in INSTA_NOISE_TAGS and tag_lower not in hashtags:
-                hashtags.append(tag_lower)
-
-        # Tagged users on this specific child
-        tagged_users = []
-        for tu in child.get("taggedUsers", []) or []:
-            if isinstance(tu, dict) and tu.get("username"):
-                tagged_users.append(tu["username"])
-
-        title_line = caption.split("\n")[0][:120] if caption else alt_text[:120]
-
-        return self._make_signal(
-            source_id=child_url.rstrip("/").split("/")[-1] or f"ig_child_{hash(child_url) % 100000}",
-            url=child_url,
-            title=title_line,
-            body=caption[len(title_line):].strip()[:300],
-            hashtags=hashtags[:15],
-            keywords=hashtags[:8],
-            score=likes,
-            views=views,
-            comments=comments,
-            published_at=None,  # Children don't always have timestamps
-            niche=niche,
-            raw_data={
-                "source_type": "instagram_apify_carousel",
-                "content_type": child.get("type", "Unknown"),
-                "likes": likes,
-                "views": views,
-                "comments": comments,
-                "tagged_users": tagged_users[:5],
-                "owner": parent.get("ownerUsername", ""),
-            },
-        )
-
-    # ─── HASHTAG EXPLORER FALLBACK ──────────────────────────────────────────────
-
-    async def _scrape_hashtag_explore(
-        self, niche: str, niche_config: dict
-    ) -> List[RawSignal]:
-        """
-        Fallback: Use Instagram's web endpoints to detect trending hashtags.
-        Doesn't get rich metadata but detects what topics are active.
-        """
-        client = await self._get_client()
-        signals: List[RawSignal] = []
-        hashtags = self._get_niche_hashtags(niche, niche_config)
-
-        for tag in hashtags[:6]:
-            try:
-                r = await client.get(
-                    f"https://www.instagram.com/explore/tags/{tag}/",
-                    headers={
-                        "User-Agent": (
-                            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                            "AppleWebKit/537.36 Chrome/122.0.0.0 Safari/537.36"
-                        ),
-                        "Accept": "text/html,application/xhtml+xml",
-                    },
-                    follow_redirects=True,
-                )
-
-                if r.status_code != 200:
-                    continue
-
-                text = r.text
-                post_count = 0
-                count_match = re.search(
-                    r'"edge_hashtag_to_media":\{"count":(\d+)', text
-                )
-                if count_match:
-                    post_count = int(count_match.group(1))
-
-                signal = self._make_signal(
-                    source_id=f"ig_hashtag_{tag}",
-                    url=f"https://www.instagram.com/explore/tags/{tag}/",
-                    title=f"#{tag} trending on Instagram ({post_count:,} posts)",
-                    body=f"Instagram hashtag #{tag} is active with {post_count:,} posts",
-                    hashtags=[tag],
-                    keywords=[tag],
-                    score=min(post_count // 1000, 10000),
-                    views=post_count,
-                    niche=niche,
-                    raw_data={
-                        "source_type": "instagram_hashtag_explore",
-                        "hashtag": tag,
-                        "post_count": post_count,
-                    },
-                )
-                signals.append(signal)
-                await asyncio.sleep(2)
-
-            except Exception as e:
-                logger.debug(f"[Instagram] Hashtag {tag} failed: {e}")
-                continue
-
-        return signals
-
-    # ─── SEED SIGNAL GENERATOR ──────────────────────────────────────────────────
-
-    def _generate_seed_signals(
-        self, niche: str, niche_config: dict
-    ) -> List[RawSignal]:
-        """
-        Generate minimal seed signals from expanded corpus.
-        Ensures Instagram always has presence in the pipeline.
-        """
-        signals: List[RawSignal] = []
-        hashtags = self._get_niche_hashtags(niche, niche_config)
-
-        for tag in hashtags[:5]:
-            signals.append(
-                self._make_signal(
-                    source_id=f"ig_seed_{tag}",
-                    url=f"https://www.instagram.com/explore/tags/{tag}/",
-                    title=f"#{tag} — Instagram Reels trend signal",
-                    body=f"Seed signal for Instagram hashtag #{tag}",
-                    hashtags=[tag],
-                    keywords=[tag],
-                    score=0,
-                    views=0,
-                    niche=niche,
-                    raw_data={"source_type": "instagram_seed"},
-                )
-            )
-
-        return signals
-
-    # ─── HELPERS ────────────────────────────────────────────────────────────────
-
-    def _get_niche_hashtags(
-        self, niche: str, niche_config: dict
-    ) -> List[str]:
-        """
-        Get comprehensive Instagram hashtags for a niche.
-        Combines:
-          1. Expanded corpus hashtags (25+ per niche)
-          2. Config seed keywords
-          3. Twitter queries (often map to IG hashtags)
-        """
-        tags: List[str] = []
-
-        # Expanded corpus
-        corpus_tags = INSTAGRAM_HASHTAG_CORPUS.get(niche, [])
-        tags.extend(corpus_tags)
-
-        # Config seed keywords
-        seed_keywords = niche_config.get("seed_keywords", [])
-        for kw in seed_keywords[:15]:
+        for kw in niche_config.get("seed_keywords", [])[:15]:
             tag = kw.lower().replace(" ", "").replace("-", "")
             if len(tag) >= 3 and tag not in INSTA_NOISE_TAGS:
                 tags.append(tag)
 
-        # Twitter queries as IG hashtags
         for q in niche_config.get("twitter_queries", [])[:5]:
             tag = q.lower().replace(" ", "").replace("#", "")
             if len(tag) >= 3 and tag not in INSTA_NOISE_TAGS:
                 tags.append(tag)
 
-        # Deduplicate preserving order
         seen: Set[str] = set()
         unique: List[str] = []
         for tag in tags:
             if tag not in seen:
                 seen.add(tag)
                 unique.append(tag)
-
         return unique
 
-    async def close(self):
+    async def close(self) -> None:
         """Clean up HTTP client."""
         if self._client and not self._client.is_closed:
             await self._client.aclose()

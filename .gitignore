@@ -45,3 +45,6 @@ models/
 *.bin
 *.pt
 *.onnx
+
+# ─── INSTAGRAM CACHE (real Apify items, runtime state) ────────────────
+.instagram_cache.json

@@ -26,7 +26,7 @@ from typing import List, Optional
 
 from loguru import logger
 
-from config import NICHES, TREND_HISTORY_HOURS
+from config import NICHES, TREND_HISTORY_HOURS, PLATFORM_MAX_AGE_HOURS
 from scrapers.base import RawSignal
 from scrapers.reddit_scraper import RedditScraper
 from scrapers.youtube_scraper import YoutubeScraper
@@ -264,15 +264,20 @@ class TrendAggregator:
         return unique
 
     def _filter_by_age(self, signals: List[RawSignal]) -> List[RawSignal]:
-        """Keep only signals published within the last MAX_SIGNAL_AGE_HOURS."""
-        cutoff = datetime.now(timezone.utc) - timedelta(hours=MAX_SIGNAL_AGE_HOURS)
+        """
+        Keep only signals published within MAX_SIGNAL_AGE_HOURS, or within the
+        platform's own limit from PLATFORM_MAX_AGE_HOURS when it has one.
+        """
+        now = datetime.now(timezone.utc)
         fresh = []
         for signal in signals:
             if signal.published_at and signal.published_at.tzinfo is None:
                 signal.published_at = signal.published_at.replace(tzinfo=timezone.utc)
             if signal.scraped_at and signal.scraped_at.tzinfo is None:
                 signal.scraped_at = signal.scraped_at.replace(tzinfo=timezone.utc)
-                
+
+            max_age = PLATFORM_MAX_AGE_HOURS.get(signal.platform, MAX_SIGNAL_AGE_HOURS)
+            cutoff = now - timedelta(hours=max_age)
             published = signal.published_at or signal.scraped_at
             if published >= cutoff:
                 fresh.append(signal)
