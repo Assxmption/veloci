@@ -1,27 +1,37 @@
 """
 scrapers/twitter_scraper.py
 
-Twitter/X scraper — official API v2 only, live data only.
+Twitter/X scraper — live X data only, from one of two real sources:
 
-Earlier versions fell back to public Nitter mirrors (all shut down) and then to
-Google News headlines relabelled as Twitter signals with a flat placeholder
-score. Neither is X data, so both are gone: this scraper either returns real
-tweets from the official recent-search endpoint or raises a clear error saying
-why it couldn't. It never substitutes anything.
+  1. Official API v2 (tweepy)  — if TWITTER_BEARER_TOKEN is set and the plan
+     allows recent search (paid, Basic+).
+  2. twscrape (open source: github.com/vladkens/twscrape) — free; drives X's
+     own web GraphQL endpoints using the cookies of a THROWAWAY X account
+     (X_COOKIES in .env). It gives two things:
+       * X's real "what's trending" topics (trending / news / sport /
+         entertainment tabs) with post counts, and
+       * recent tweets for the niche's queries, with real timestamps and
+         like / retweet / reply / view counts.
 
-Access reality (X API, 2024-2026):
-  - Free tier: no read/search access  -> this scraper reports "unavailable"
-  - Basic tier and up: recent search works (needs TWITTER_BEARER_TOKEN)
-Without a working token the Twitter engine contributes nothing to a cycle, and
-the status/health output says so plainly.
+If neither works the scrape raises TwitterUnavailable with the reasons — it
+never substitutes news headlines or placeholder data.
 
-Velocity: tweets from the last 3h are fetched; the ranker measures acceleration
-from each tweet's real created_at, so no extra bookkeeping is needed here.
+Caveats worth knowing
+  - Scraping X with an account breaks X's terms of service; the account can be
+    rate-limited or suspended. Use a throwaway account, never your main one.
+  - twscrape depends on X's undocumented web API, which changes without notice;
+    when it breaks, `pip install -U twscrape` is usually the fix.
+  - twscrape sends anonymous usage telemetry by default; this module turns it
+    off (TWS_TELEMETRY=0) before importing it.
+  - Cookies expire / get revoked: re-copy auth_token and ct0 when you see
+    "cookies rejected" in the engine status.
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
@@ -34,8 +44,18 @@ try:
 except ImportError:
     HAS_TWEEPY = False
 
+# Must be set BEFORE twscrape is imported: it reads this to decide whether to
+# phone home with usage statistics.
+os.environ.setdefault("TWS_TELEMETRY", "0")
+try:
+    from twscrape import API as XAPI, AccountsPool as XAccountsPool
+    HAS_TWSCRAPE = True
+except ImportError:
+    HAS_TWSCRAPE = False
+
 from config import (
     TWITTER_BEARER_TOKEN, PLATFORM_TRUST, TWITTER_MAX_RESULTS, TWITTER_LOOKBACK_HOURS,
+    X_COOKIES, X_ACCOUNT_NAME, X_ACCOUNTS_DB,
 )
 from scrapers.base import BaseScraper, RawSignal
 
@@ -46,6 +66,31 @@ UNAVAILABLE_COOLDOWN_SECONDS = 6 * 3600
 # Local engagement floor. (The web-search operator `min_faves:` is NOT supported
 # by the v2 API, so this is filtered after fetching.)
 MIN_TWEET_ENGAGEMENT = 5
+
+
+# Which X "Trending" tab(s) to read for each niche (always includes "trending").
+X_TREND_TABS = {
+    "tech_ai": ["trending", "news"],
+    "finance": ["trending", "news"],
+    "entertainment": ["trending", "entertainment", "sport"],
+}
+X_TRENDS_PER_TAB = 25
+X_TWEETS_PER_QUERY = 40
+X_SCRAPE_TIMEOUT_SECONDS = 240
+
+_POST_COUNT_RE = re.compile(r"([\d.,]+)\s*([KM]?)\s+(?:posts|tweets)", re.IGNORECASE)
+
+
+def parse_post_count(text: str) -> int:
+    """'34.5K posts' -> 34500, '1.2M posts' -> 1200000, anything else -> 0."""
+    m = _POST_COUNT_RE.search(text or "")
+    if not m:
+        return 0
+    try:
+        n = float(m.group(1).replace(",", ""))
+    except ValueError:
+        return 0
+    return int(n * {"": 1, "K": 1_000, "M": 1_000_000}[m.group(2).upper()])
 
 
 class TwitterUnavailable(RuntimeError):
@@ -61,6 +106,8 @@ class TwitterScraper(BaseScraper):
         self._client: Optional["tweepy.Client"] = None
         self._unavailable_until: float = 0.0
         self._unavailable_reason: str = ""
+        self._x_api = None            # twscrape API, created lazily
+        self._x_cookies_loaded: str = ""
 
     # ── access ────────────────────────────────────────────────────────────────
 
@@ -88,27 +135,190 @@ class TwitterScraper(BaseScraper):
             self._unavailable_until = time.monotonic() + UNAVAILABLE_COOLDOWN_SECONDS
 
     async def health_check(self) -> bool:
+        """True if either the official API or the twscrape cookies work."""
         loop = asyncio.get_event_loop()
 
-        def _probe() -> bool:
+        def _probe_api() -> bool:
             try:
-                client = self._get_client()
-                client.search_recent_tweets(query="news lang:en -is:retweet", max_results=10)
+                self._get_client().search_recent_tweets(query="news lang:en -is:retweet", max_results=10)
                 return True
             except TwitterUnavailable as e:
-                logger.warning(f"[Twitter] unavailable: {e}")
+                logger.info(f"[Twitter] official API unavailable: {e}")
             except Exception as e:
                 self._note_access_error(e)
-                logger.warning(f"[Twitter] health check failed: {e}")
+                logger.info(f"[Twitter] official API check failed: {e}")
             return False
 
-        return await loop.run_in_executor(None, _probe)
+        if TWITTER_BEARER_TOKEN and await loop.run_in_executor(None, _probe_api):
+            return True
+        if X_COOKIES:
+            try:
+                api = await self._get_x_api()
+                async for _ in api.trends("trending", limit=1):
+                    return True
+                return True  # authenticated, simply no trend returned
+            except Exception as e:
+                logger.warning(f"[Twitter] twscrape check failed: {self._describe_x_error(e)}")
+        else:
+            logger.warning("[Twitter] no credentials: set X_COOKIES (free, throwaway account) "
+                           "or TWITTER_BEARER_TOKEN (paid API)")
+        return False
 
     # ── scraping ──────────────────────────────────────────────────────────────
 
     async def scrape(self, niche: str, niche_config: dict) -> List[RawSignal]:
+        reasons: List[str] = []
         loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, self._scrape_api, niche, niche_config)
+
+        # 1. Official API (only if a token is configured)
+        if TWITTER_BEARER_TOKEN:
+            try:
+                return await loop.run_in_executor(None, self._scrape_api, niche, niche_config)
+            except TwitterUnavailable as e:
+                reasons.append(f"official API: {e}")
+
+        # 2. twscrape with a throwaway account's cookies (free)
+        if X_COOKIES:
+            try:
+                return await asyncio.wait_for(
+                    self._scrape_twscrape(niche, niche_config), X_SCRAPE_TIMEOUT_SECONDS
+                )
+            except asyncio.TimeoutError:
+                reasons.append(f"twscrape: timed out after {X_SCRAPE_TIMEOUT_SECONDS}s "
+                               "(account rate-limited?)")
+            except TwitterUnavailable as e:
+                reasons.append(f"twscrape: {e}")
+        else:
+            reasons.append("twscrape: X_COOKIES is not set")
+
+        raise TwitterUnavailable("; ".join(reasons))
+
+    # ── twscrape backend ──────────────────────────────────────────────────────
+
+    async def _get_x_api(self):
+        """Create the twscrape client and load the account cookies (once per change)."""
+        if not HAS_TWSCRAPE:
+            raise TwitterUnavailable("twscrape is not installed (pip install twscrape)")
+        if self._x_api is None:
+            pool = XAccountsPool(X_ACCOUNTS_DB)
+            self._x_api = XAPI(pool, raise_when_no_account=True, wait_timeout=90)
+        if self._x_cookies_loaded != X_COOKIES:
+            try:
+                await self._x_api.pool.add_account_cookies(X_ACCOUNT_NAME, X_COOKIES)
+            except ValueError as e:
+                raise TwitterUnavailable(f"X_COOKIES is invalid: {e}")
+            self._x_cookies_loaded = X_COOKIES
+        return self._x_api
+
+    async def _scrape_twscrape(self, niche: str, niche_config: dict) -> List[RawSignal]:
+        api = await self._get_x_api()
+        signals: List[RawSignal] = []
+        attempts = failures = 0
+        last_error = ""
+
+        # X's own trending topics
+        for tab in X_TREND_TABS.get(niche, ["trending", "news"]):
+            attempts += 1
+            try:
+                async for trend in api.trends(tab, limit=X_TRENDS_PER_TAB):
+                    sig = self._trend_to_signal(trend, niche, tab)
+                    if sig:
+                        signals.append(sig)
+            except Exception as e:
+                failures += 1
+                last_error = self._describe_x_error(e)
+                logger.warning(f"[Twitter/twscrape] trends '{tab}' failed: {last_error}")
+
+        # Recent, already-liked tweets for the niche's queries
+        since = int(time.time() - 3600 * max(1, min(TWITTER_LOOKBACK_HOURS, 6)))
+        queries = list(dict.fromkeys(
+            niche_config.get("twitter_queries", [])[:4] + niche_config.get("seed_keywords", [])[:2]
+        ))[:5]
+        for term in queries:
+            attempts += 1
+            q = f'"{term}" lang:en -filter:retweets -filter:replies min_faves:10 since_time:{since}'
+            try:
+                async for tweet in api.search(q, limit=X_TWEETS_PER_QUERY, kv={"product": "Latest"}):
+                    sig = self._x_tweet_to_signal(tweet, niche, term)
+                    if sig:
+                        signals.append(sig)
+            except Exception as e:
+                failures += 1
+                last_error = self._describe_x_error(e)
+                logger.warning(f"[Twitter/twscrape] search '{term}' failed: {last_error}")
+
+        if attempts and failures == attempts:
+            raise TwitterUnavailable(last_error or f"all {attempts} X requests failed")
+
+        logger.info(f"[Twitter/twscrape] {len(signals)} signals for niche={niche}")
+        return signals
+
+    @staticmethod
+    def _describe_x_error(e: Exception) -> str:
+        text = f"{type(e).__name__}: {e}"
+        if any(k in text for k in ("401", "403", "Unauthorized", "Forbidden", "NoAccount", "inactive")):
+            return f"cookies rejected or account locked ({text[:140]}) — re-copy auth_token/ct0"
+        return text[:200]
+
+    def _trend_to_signal(self, trend, niche: str, tab: str) -> Optional[RawSignal]:
+        try:
+            name = (trend.name or "").strip()
+            if not name:
+                return None
+            meta = getattr(trend, "trend_metadata", None)
+            description = (getattr(meta, "meta_description", "") or "").strip()
+            context = (getattr(meta, "domain_context", "") or "").strip()
+            return RawSignal(
+                platform="twitter_velocity",
+                platform_trust=self.trust_weight,
+                source_id=f"xtrend_{tab}_{name[:60]}",
+                url="https://x.com/search?q=" + name.replace("#", "%23").replace(" ", "%20"),
+                title=name,
+                body=" · ".join(x for x in (context, description) if x),
+                keywords=[name.lstrip("#")],
+                score=parse_post_count(description),
+                published_at=None,  # a trend has no publish time; it is "now" by definition
+                niche=niche,
+                raw_data={"type": "x_trend", "tab": tab, "rank": str(getattr(trend, "rank", "")),
+                          "source": "twscrape"},
+            )
+        except Exception as e:
+            logger.debug(f"[Twitter/twscrape] trend_to_signal error: {e}")
+            return None
+
+    def _x_tweet_to_signal(self, tweet, niche: str, query_term: str) -> Optional[RawSignal]:
+        try:
+            text = (tweet.rawContent or "").strip()
+            date = tweet.date
+            if not text or date is None or getattr(tweet, "retweetedTweet", None):
+                return None
+            likes, rts = tweet.likeCount or 0, tweet.retweetCount or 0
+            if likes + rts < MIN_TWEET_ENGAGEMENT:
+                return None
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=timezone.utc)
+            return RawSignal(
+                platform="twitter_velocity",
+                platform_trust=self.trust_weight,
+                source_id=str(tweet.id),
+                url=tweet.url or f"https://x.com/i/web/status/{tweet.id}",
+                title=text[:280],
+                hashtags=list(tweet.hashtags or []),
+                keywords=[query_term],
+                score=likes,
+                comments=tweet.replyCount or 0,
+                shares=rts + (tweet.quoteCount or 0),
+                views=tweet.viewCount or 0,
+                published_at=date.astimezone(timezone.utc).replace(tzinfo=None),
+                niche=niche,
+                raw_data={"query_term": query_term, "owner": getattr(tweet.user, "username", ""),
+                          "source": "twscrape"},
+            )
+        except Exception as e:
+            logger.debug(f"[Twitter/twscrape] tweet_to_signal error: {e}")
+            return None
+
+    # ── official API backend ──────────────────────────────────────────────────
 
     def _scrape_api(self, niche: str, niche_config: dict) -> List[RawSignal]:
         client = self._get_client()  # raises TwitterUnavailable -> visible failure

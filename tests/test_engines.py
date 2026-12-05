@@ -348,6 +348,147 @@ class TwitterTests(unittest.TestCase):
             self.assertFalse(hasattr(ts, gone) or hasattr(ts.TwitterScraper, gone), gone)
 
 
+
+# ─── TWITTER via twscrape (free path) ────────────────────────────────────────
+
+def x_tweet(tid, likes=50, rts=5, hours_ago=1, retweet=False, text="AI model news"):
+    return SimpleNamespace(
+        id=tid, url=f"https://x.com/u/status/{tid}", rawContent=text,
+        date=NOW - timedelta(hours=hours_ago), likeCount=likes, retweetCount=rts, replyCount=3,
+        quoteCount=2, viewCount=4000, hashtags=["ai"], user=SimpleNamespace(username="someone"),
+        retweetedTweet=SimpleNamespace() if retweet else None,
+    )
+
+
+def x_trend(name, desc="34.5K posts", ctx="Technology"):
+    return SimpleNamespace(name=name, rank="3", trend_metadata=SimpleNamespace(
+        meta_description=desc, domain_context=ctx))
+
+
+class FakeXApi:
+    """Stands in for twscrape.API: async generators like the real one."""
+    def __init__(self, trends=(), tweets=(), fail=None):
+        self._trends, self._tweets, self.fail = list(trends), list(tweets), fail
+        self.queries, self.pool = [], SimpleNamespace(add_account_cookies=self._add)
+
+    async def _add(self, *a, **k):
+        pass
+
+    async def trends(self, tab, limit=-1):
+        if self.fail:
+            raise self.fail
+        for t in self._trends:
+            yield t
+
+    async def search(self, q, limit=-1, kv=None):
+        self.queries.append((q, kv))
+        if self.fail:
+            raise self.fail
+        for t in self._tweets:
+            yield t
+
+
+@unittest.skipUnless(HAVE_DEPS, "dependencies not installed")
+class TwscrapeBackendTests(unittest.TestCase):
+    CFG = {"twitter_queries": ["AI", "GPT"], "seed_keywords": []}
+
+    def make(self, api, cookies="auth_token=a; ct0=b", token=""):
+        from scrapers import twitter_scraper as ts
+        ts.X_COOKIES, ts.TWITTER_BEARER_TOKEN = cookies, token
+        s = ts.TwitterScraper()
+        s._x_api, s._x_cookies_loaded = api, cookies
+        return ts, s
+
+    def run_scrape(self, s, niche="tech_ai"):
+        return asyncio.run(s.scrape(niche, self.CFG))
+
+    def test_parse_post_count(self):
+        from scrapers.twitter_scraper import parse_post_count
+        self.assertEqual(parse_post_count("34.5K posts"), 34_500)
+        self.assertEqual(parse_post_count("1.2M posts"), 1_200_000)
+        self.assertEqual(parse_post_count("812 posts"), 812)
+        self.assertEqual(parse_post_count("Trending with Taylor Swift"), 0)
+
+    def test_trends_and_tweets_become_signals(self):
+        api = FakeXApi(trends=[x_trend("#GPT6")], tweets=[x_tweet(1), x_tweet(2, retweet=True), x_tweet(3, likes=0, rts=1)])
+        ts, s = self.make(api)
+        sigs = self.run_scrape(s)
+        trend = [x for x in sigs if x.raw_data.get("type") == "x_trend"][0]
+        self.assertEqual((trend.title, trend.score, trend.published_at, trend.platform),
+                         ("#GPT6", 34_500, None, "twitter_velocity"))
+        tweets = [x for x in sigs if x.raw_data.get("type") != "x_trend"]
+        self.assertEqual({t.source_id for t in tweets}, {"1"})  # retweet and low-engagement tweet dropped
+        t = tweets[0]
+        self.assertEqual((t.score, t.shares, t.views, t.raw_data["owner"]), (50, 7, 4000, "someone"))
+        self.assertLess(abs((t.published_at - utc_naive(1)).total_seconds()), 5)
+
+    def test_search_query_asks_for_recent_liked_english_originals(self):
+        api = FakeXApi(tweets=[x_tweet(1)])
+        ts, s = self.make(api)
+        self.run_scrape(s)
+        q, kv = api.queries[0]
+        for needle in ("lang:en", "-filter:retweets", "min_faves:", "since_time:"):
+            self.assertIn(needle, q)
+        self.assertEqual(kv, {"product": "Latest"})
+
+    def test_trend_tabs_follow_the_niche(self):
+        seen = []
+
+        class Api(FakeXApi):
+            async def trends(self, tab, limit=-1):
+                seen.append(tab)
+                return
+                yield
+        ts, s = self.make(Api())
+        self.run_scrape(s, "entertainment")
+        self.assertEqual(seen, ["trending", "entertainment", "sport"])
+
+    def test_rejected_cookies_raise_with_a_useful_message(self):
+        ts, s = self.make(FakeXApi(fail=Exception("403 Forbidden")))
+        with self.assertRaises(ts.TwitterUnavailable) as cm:
+            self.run_scrape(s)
+        self.assertIn("re-copy auth_token", str(cm.exception))
+
+    def test_nothing_configured_says_what_to_set(self):
+        ts, s = self.make(None, cookies="", token="")
+        with self.assertRaises(ts.TwitterUnavailable) as cm:
+            self.run_scrape(s)
+        self.assertIn("X_COOKIES", str(cm.exception))
+
+    def test_failed_official_api_falls_through_to_twscrape(self):
+        ts, s = self.make(FakeXApi(tweets=[x_tweet(9)]), token="tok")
+        s._unavailable_until = 10**12  # official API in cooldown
+        s._unavailable_reason = "X API refused recent-search access"
+        sigs = self.run_scrape(s)
+        self.assertIn("9", {x.source_id for x in sigs})
+
+    def test_all_failures_report_both_backends(self):
+        ts, s = self.make(FakeXApi(fail=Exception("401 Unauthorized")), token="tok")
+        s._unavailable_until = 10**12
+        s._unavailable_reason = "official API refused"
+        with self.assertRaises(ts.TwitterUnavailable) as cm:
+            self.run_scrape(s)
+        self.assertIn("official API", str(cm.exception))
+        self.assertIn("twscrape", str(cm.exception))
+
+    def test_telemetry_is_switched_off(self):
+        import scrapers.twitter_scraper  # noqa: F401
+        self.assertEqual(os.environ.get("TWS_TELEMETRY"), "0")
+
+    def test_invalid_cookie_string_is_reported_not_crashed(self):
+        from scrapers import twitter_scraper as ts
+        if not ts.HAS_TWSCRAPE:
+            self.skipTest("twscrape not installed")
+        ts.X_COOKIES = "nonsense"
+        s = ts.TwitterScraper()
+        s._x_accounts_db = None
+        import tempfile
+        ts.X_ACCOUNTS_DB = os.path.join(tempfile.mkdtemp(), "x.db")
+        with self.assertRaises(ts.TwitterUnavailable) as cm:
+            asyncio.run(s._get_x_api())
+        self.assertIn("X_COOKIES is invalid", str(cm.exception))
+
+
 # ─── YOUTUBE / GOOGLE TRENDS ─────────────────────────────────────────────────
 
 @unittest.skipUnless(HAVE_DEPS, "dependencies not installed")

@@ -8,7 +8,8 @@
 # ── Scrapers ──────────────────────────────────────────────
 praw>=7.7.0                   # Reddit API
 google-api-python-client>=2.100.0  # YouTube Data API v3
-tweepy>=4.14.0                # Twitter/X API
+tweepy>=4.14.0                # Twitter/X official API (paid plans)
+twscrape>=0.21.0              # Twitter/X open-source scraper (free; needs a throwaway account's cookies)
 pytrends>=4.9.0               # Google Trends (unofficial)
 feedparser>=6.0.0             # RSS feed parsing (news + Google trending searches)
 newsapi-python>=0.2.7         # NewsAPI client (optional; needs NEWS_API_KEY)

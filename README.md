@@ -150,7 +150,7 @@ veloci/
 │   ├── reddit_scraper.py          ← PRAW (rising + hot + high-ratio new)
 │   ├── youtube_scraper.py         ← YouTube Data API v3 (trending chart + fresh search, real stats)
 │   ├── google_trends_scraper.py   ← Trending-searches RSS + pytrends (rising queries, spikes)
-│   ├── twitter_scraper.py         ← X API v2 recent search (paid tier; no substitute data)
+│   ├── twitter_scraper.py         ← X trends + tweets via twscrape (free, throwaway-account cookies) or the official API
 │   ├── news_scraper.py            ← RSS + NewsAPI + GDELT
 │   └── instagram_scraper.py       ← Apify, live-only (no fallback data)
 │
@@ -398,7 +398,7 @@ What it runs:
 
 1. **Instagram Apify can hit credit limits** — The free tier gives ~$5/month in credits (~5K reels). There is no fallback data: when the budget runs out (or `APIFY_TOKEN` is missing) Instagram contributes **zero** signals and logs an error, and the rest of the pipeline keeps running. Runs are paced (`INSTAGRAM_REFRESH_HOURS`, default 48) so 3 niches fit in ~45 runs/month.
 
-2. **X/Twitter needs a paid API plan** — recent search is not available on the free tier. Without a working `TWITTER_BEARER_TOKEN` the Twitter engine returns nothing and the cycle report lists it as `failed` with the reason. There is no scraped or news-derived stand-in. Basic is ~$100/mo.
+2. **X/Twitter: free path = twscrape + a throwaway account.** Set `X_COOKIES="auth_token=...; ct0=..."` (copied from a logged-in browser on a *throwaway* X account) and the engine reads X's real trending topics and recent liked tweets via the open-source [twscrape](https://github.com/vladkens/twscrape). This breaks X's terms of service — the account can be limited or suspended — and depends on X's undocumented web API, so it can break without notice (`pip install -U twscrape`). If you have a paid API plan, `TWITTER_BEARER_TOKEN` is used first. With neither working, the engine returns nothing and the report lists it as `failed` with the reason; no stand-in data is ever used.
 
 3. **Google Trends 429s** — pytrends is unofficial (the trending-searches RSS works without it). The 2.5s inter-request delay is conservative and should be fine. If you see 429s, bump `INTER_REQUEST_DELAY` in `config.py`.
 

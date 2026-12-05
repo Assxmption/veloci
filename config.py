@@ -26,6 +26,15 @@ YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY", "")
 # Twitter/X  →  developer.twitter.com → create app → bearer token (free tier)
 TWITTER_BEARER_TOKEN = os.getenv("TWITTER_BEARER_TOKEN", "")
 
+# X/Twitter without the paid API: open-source `twscrape` driven by the cookies
+# of a THROWAWAY X account (not your main one — scraping breaks X's terms and
+# can get the account suspended). In a logged-in browser: DevTools →
+# Application → Cookies → x.com, copy auth_token and ct0, then set
+#   X_COOKIES="auth_token=...; ct0=..."
+X_COOKIES      = os.getenv("X_COOKIES", "")
+X_ACCOUNT_NAME = os.getenv("X_ACCOUNT_NAME", "veloci_x")   # just a label for the pool
+X_ACCOUNTS_DB  = os.getenv("X_ACCOUNTS_DB", str(Path(__file__).parent / "x_accounts.db"))
+
 # NewsAPI  →  newsapi.org → free tier (100 req/day)
 NEWS_API_KEY = os.getenv("NEWS_API_KEY", "")
 
@@ -47,7 +56,7 @@ from loguru import logger as _logger
 
 _SENSITIVE_VALUES = [
     v for v in [YOUTUBE_API_KEY, TWITTER_BEARER_TOKEN, NEWS_API_KEY,
-                REDDIT_CLIENT_SECRET, REDDIT_CLIENT_ID, APIFY_TOKEN,
+                REDDIT_CLIENT_SECRET, REDDIT_CLIENT_ID, APIFY_TOKEN, X_COOKIES,
                 IG_USERNAME, IG_PASSWORD]
     if v and len(v) > 4
 ]
