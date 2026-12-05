@@ -121,8 +121,11 @@ class NewsScraper(BaseScraper):
                 layer_errors.append(name)
                 logger.warning(f"[News] {name} layer failed: {result}")
 
-        if not signals and len(layer_errors) == len(results):
-            raise RuntimeError("every news layer failed (network blocked?)")
+        if not signals and layer_errors:
+            # NewsAPI with no key is "not configured", not a failure — but a dead
+            # RSS or GDELT layer with nothing else to show is, and must be visible.
+            raise RuntimeError(f"no news signals and these layers failed: {', '.join(layer_errors)} "
+                               "(network blocked, or feeds dead?)")
 
         logger.info(f"[News] {len(signals)} total signals for niche={niche}")
         return signals
@@ -285,9 +288,11 @@ class NewsScraper(BaseScraper):
         Free, no auth, no rate limit (be polite with delays).
         """
         signals: List[RawSignal] = []
+        attempts = failures = 0
 
         async with aiohttp.ClientSession() as session:
             for kw in [k for k in keywords if len(k) >= 3][:2]:  # GDELT rejects very short terms
+                attempts += 1
                 try:
                     url = GDELT_GKG_URL.format(
                         query=kw.replace(" ", "%20")
@@ -298,7 +303,7 @@ class NewsScraper(BaseScraper):
                         headers={"User-Agent": "veloci-bot/1.0"},
                     ) as resp:
                         if resp.status != 200:
-                            continue
+                            raise RuntimeError(f"HTTP {resp.status}")
                         data = await resp.json(content_type=None)
 
                     articles = data.get("articles", [])
@@ -310,8 +315,11 @@ class NewsScraper(BaseScraper):
                     await asyncio.sleep(1.5)  # Polite delay
 
                 except Exception as e:
+                    failures += 1
                     logger.debug(f"[GDELT] failed kw='{kw}': {e}")
 
+        if attempts and failures == attempts:
+            raise RuntimeError(f"GDELT: all {attempts} requests failed")
         return signals
 
     def _gdelt_article_to_signal(

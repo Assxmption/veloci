@@ -431,6 +431,12 @@ class TwscrapeBackendTests(unittest.TestCase):
             self.assertIn(needle, q)
         self.assertEqual(kv, {"product": "Latest"})
 
+    def test_a_tweet_returned_by_two_queries_is_emitted_once(self):
+        api = FakeXApi(tweets=[x_tweet(1)])  # same tweet comes back for every query
+        ts, s = self.make(api)
+        sigs = self.run_scrape(s)
+        self.assertEqual([x.source_id for x in sigs].count("1"), 1)
+
     def test_trend_tabs_follow_the_niche(self):
         seen = []
 
@@ -617,6 +623,36 @@ class NewsTests(unittest.TestCase):
         self.s._scrape_rss = self.s._scrape_newsapi = self.s._scrape_gdelt = boom
         with self.assertRaises(RuntimeError):
             asyncio.run(self.s.scrape("tech_ai", {"seed_keywords": ["AI"]}))
+
+    def test_a_dead_rss_layer_is_not_hidden_by_the_other_layers_being_empty(self):
+        async def dead(*a, **k):
+            raise RuntimeError("all RSS feeds failed")
+
+        async def empty(*a, **k):
+            return []  # e.g. NewsAPI with no key configured
+        self.s._scrape_rss, self.s._scrape_newsapi, self.s._scrape_gdelt = dead, empty, empty
+        with self.assertRaises(RuntimeError) as cm:
+            asyncio.run(self.s.scrape("tech_ai", {"seed_keywords": ["AI"]}))
+        self.assertIn("rss", str(cm.exception))
+
+    def test_unconfigured_newsapi_alone_is_not_an_error(self):
+        async def ok(*a, **k):
+            return []
+        self.s._scrape_rss = self.s._scrape_newsapi = self.s._scrape_gdelt = ok
+        self.assertEqual(asyncio.run(self.s.scrape("tech_ai", {"seed_keywords": ["AI"]})), [])
+
+    def test_gdelt_raises_when_every_request_fails(self):
+        async def run():
+            # unreachable host on a closed local port -> every request fails fast
+            from scrapers import news_scraper as n
+            old = n.GDELT_GKG_URL
+            n.GDELT_GKG_URL = "http://127.0.0.1:9/{query}"
+            try:
+                return await self.s._scrape_gdelt("tech_ai", ["AI model", "chip"])
+            finally:
+                n.GDELT_GKG_URL = old
+        with self.assertRaises(RuntimeError):
+            asyncio.run(run())
 
     def test_newsapi_budget_is_enforced_inside_the_scraper(self):
         from scrapers import news_scraper as n

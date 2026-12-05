@@ -216,6 +216,37 @@ NICHES: dict = {
         ],
         "posting_windows_utc": ["10:00", "14:00", "18:00", "21:00", "23:00"],
     },
+
+    # India's delimitation of Lok Sabha / state assembly constituencies (the
+    # post-census redrawing of seats, and the North-South representation debate).
+    "delimitation_bill": {
+        "display_name": "Delimitation Bill (India)",
+        "channel_count": 4,
+        "channel_angles": ["broad", "deep_dive", "reaction", "data"],
+        "subreddits": [
+            "india", "IndiaSpeaks", "IndianPublicPolicy", "unitedstatesofindia",
+            "IndianPolitics", "Kerala", "tamilnadu", "karnataka", "Telangana",
+        ],
+        "subreddits_rising": ["india", "IndiaSpeaks", "unitedstatesofindia", "IndianPublicPolicy"],
+        "youtube_categories": ["25"],            # News & Politics
+        "youtube_region_codes": ["IN"],
+        "youtube_search_terms": [
+            "delimitation bill", "delimitation explained", "Lok Sabha seats south India",
+        ],
+        "twitter_queries": [
+            "delimitation", "delimitation bill", "Lok Sabha seats", "constituency delimitation",
+            "south India seats",
+        ],
+        # Used both as search seeds and as the niche filter: a trend is kept only
+        # if its keywords / topic words / entities / hashtags overlap this set.
+        "seed_keywords": [
+            "delimitation", "delimitation bill", "constituencies", "constituency",
+            "lok sabha", "census", "women's reservation", "parliament",
+            "north-south", "southern states", "representation",
+        ],
+        "rss_feeds": [],  # GLOBAL_RSS_FEEDS already carries the major Indian outlets
+        "posting_windows_utc": ["02:30", "07:30", "12:30", "15:30"],
+    },
 }
 
 # ─── PIPELINE SETTINGS ────────────────────────────────────────────────────────

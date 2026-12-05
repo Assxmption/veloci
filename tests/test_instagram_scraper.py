@@ -93,6 +93,25 @@ class InstagramScraperTests(unittest.TestCase):
         self.assertEqual(fake.starts, [])
         self.assertFalse(asyncio.run(scraper.health_check()))
 
+    def test_every_reason_for_returning_nothing_is_recorded_as_an_error(self):
+        # No token / budget gone / Apify failed must read as "failed", not "ok, nothing found".
+        scraper, _ = self.make([good_item()], token="")
+        asyncio.run(scraper.safe_scrape(NICHE, NICHE_CFG))
+        self.assertIn("APIFY_TOKEN", scraper.last_error)
+
+        scraper, _ = self.make([good_item()])
+        scraper._budget["runs"] = ig.APIFY_MAX_RUNS_PER_MONTH
+        asyncio.run(scraper.safe_scrape(NICHE, NICHE_CFG))
+        self.assertTrue(scraper.last_error)
+
+        scraper, _ = self.make([good_item()], start_status=500)
+        asyncio.run(scraper.safe_scrape(NICHE, NICHE_CFG))
+        self.assertTrue(scraper.last_error)
+
+        scraper, _ = self.make([good_item()])  # healthy run: no error
+        self.assertTrue(asyncio.run(scraper.safe_scrape(NICHE, NICHE_CFG)))
+        self.assertIsNone(scraper.last_error)
+
     def test_apify_start_failure_returns_nothing(self):
         scraper, _ = self.make([good_item()], start_status=500)
         self.assertEqual(self.run_scrape(scraper), [])

@@ -250,8 +250,19 @@ class TwitterScraper(BaseScraper):
         if attempts and failures == attempts:
             raise TwitterUnavailable(last_error or f"all {attempts} X requests failed")
 
+        signals = self._dedupe(signals)
         logger.info(f"[Twitter/twscrape] {len(signals)} signals for niche={niche}")
         return signals
+
+    @staticmethod
+    def _dedupe(signals: List[RawSignal]) -> List[RawSignal]:
+        """One signal per tweet/trend even when several queries return it."""
+        seen, out = set(), []
+        for s in signals:
+            if s.source_id not in seen:
+                seen.add(s.source_id)
+                out.append(s)
+        return out
 
     @staticmethod
     def _describe_x_error(e: Exception) -> str:

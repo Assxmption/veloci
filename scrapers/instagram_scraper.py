@@ -325,6 +325,7 @@ class InstagramScraper(BaseScraper):
             logger.error(
                 f"[Instagram] No APIFY_TOKEN — returning 0 signals for {niche} (no fallback data)"
             )
+            self.last_error = "APIFY_TOKEN is not set"
             return []
 
         cached = self._fresh_cached_items(niche)
@@ -339,11 +340,13 @@ class InstagramScraper(BaseScraper):
             can_run, reason = self._budget_check()
             if not can_run:
                 logger.error(f"[Instagram] {niche}: 0 signals — {reason}")
+                self.last_error = reason
                 return []
             items = await self._fetch_live(niche, niche_config)
             provenance, cache_age = "live", 0.0
             if not items:
                 logger.error(f"[Instagram] {niche}: Apify returned no usable items — 0 signals")
+                self.last_error = "Apify run failed or returned no usable items"
                 return []
 
         signals, stats = self._items_to_signals(items, niche, provenance, cache_age)
