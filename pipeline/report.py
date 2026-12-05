@@ -1,0 +1,219 @@
+"""
+pipeline/report.py
+
+Turns a finished cycle into something a person can read: the ranked trends, the
+actual trending reels / posts / videos behind each one (with links), and a flat
+"top posts per platform" view that also includes standouts that didn't land in a
+multi-source trend.
+
+Pure functions over TrendCluster / RawSignal objects — no network, no models —
+so the report is testable and reflects only what the scrapers really returned.
+If an engine delivered nothing, the report says so (engines section) rather than
+papering over it.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Dict, Iterable, List, Optional
+
+PLATFORM_LABELS = {
+    "instagram_reels": "Instagram",
+    "reddit_rising": "Reddit (rising)",
+    "reddit_hot": "Reddit (hot)",
+    "youtube_trending": "YouTube (trending chart)",
+    "youtube_search": "YouTube (new videos)",
+    "twitter_velocity": "X / Twitter",
+    "google_trends_rising": "Google Trends",
+    "news_rss": "News (RSS)",
+    "news_api": "News (NewsAPI)",
+    "gdelt": "News (GDELT)",
+}
+
+# Platforms whose items are individual pieces of social content a person could
+# watch or read, as opposed to search-interest readings.
+POST_PLATFORMS = (
+    "instagram_reels", "reddit_rising", "reddit_hot", "youtube_trending",
+    "youtube_search", "twitter_velocity",
+)
+
+
+def _age_hours(signal, now: datetime) -> Optional[float]:
+    t = signal.published_at
+    if t is None:
+        return None
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=timezone.utc)
+    return max((now - t).total_seconds() / 3600.0, 0.0)
+
+
+def _kind(signal) -> str:
+    """Human label for what the item is (reel, post, video, ...)."""
+    p = signal.platform
+    if p == "instagram_reels":
+        ctype = str(signal.raw_data.get("content_type", "")).lower()
+        return "Reel/video" if ctype == "video" else "Post"
+    return {
+        "reddit_rising": "Post", "reddit_hot": "Post",
+        "youtube_trending": "Video", "youtube_search": "Video",
+        "twitter_velocity": "Tweet",
+    }.get(p, "Item")
+
+
+def post_entry(signal, now: Optional[datetime] = None) -> dict:
+    """One trending item, flattened for display/JSON."""
+    now = now or datetime.now(timezone.utc)
+    age = _age_hours(signal, now)
+    interactions = signal.score + signal.comments + signal.shares
+    return {
+        "platform": signal.platform,
+        "platform_label": PLATFORM_LABELS.get(signal.platform, signal.platform),
+        "kind": _kind(signal),
+        "title": (signal.title or "").strip().replace("\n", " ")[:140],
+        "url": signal.url,
+        "author": (signal.raw_data.get("owner") or signal.raw_data.get("channel")
+                   or signal.raw_data.get("subreddit") or ""),
+        "views": signal.views,
+        "likes": signal.score,
+        "comments": signal.comments,
+        "shares": signal.shares,
+        "age_hours": round(age, 1) if age is not None else None,
+        # Interactions per hour since posting (age floored at 1h so a brand-new
+        # post with 3 likes doesn't outrank an established one).
+        "per_hour": round(interactions / max(age, 1.0), 1) if age is not None else None,
+        "quality": round(signal.quality, 2),
+        "provenance": signal.provenance,
+    }
+
+
+def _sort_key(entry: dict):
+    # Fast-growing first; undated items (no per_hour) last.
+    return (entry["per_hour"] is not None, entry["per_hour"] or 0.0, entry["likes"])
+
+
+def build_report(
+    niche: str,
+    clusters: Iterable,
+    signals: Iterable,
+    scraper_status: Optional[Dict[str, dict]] = None,
+    posts_per_trend: int = 5,
+    top_per_platform: int = 8,
+    now: Optional[datetime] = None,
+) -> dict:
+    now = now or datetime.now(timezone.utc)
+    clusters = list(clusters)
+    signals = list(signals)
+
+    in_trend_urls = {s.url for c in clusters for s in c.sources if s.url}
+
+    trends = []
+    for rank, c in enumerate(clusters, 1):
+        posts = [post_entry(s, now) for s in c.sources if s.platform in POST_PLATFORMS]
+        posts.sort(key=_sort_key, reverse=True)
+        other = sorted({PLATFORM_LABELS.get(s.platform, s.platform)
+                        for s in c.sources if s.platform not in POST_PLATFORMS})
+        trends.append({
+            "rank": rank,
+            "tier": c.tier,
+            "score": round(c.composite_score, 3),
+            "topic": c.topic,
+            "keywords": list(c.keywords[:6]),
+            "platforms": sorted({PLATFORM_LABELS.get(p, p) for p in c.platforms}),
+            "confirmed_by_search_or_news": other,
+            "signal_count": len(c.sources),
+            "velocity": round(c.velocity_score, 2),
+            "cross_platform": round(c.cross_platform_score, 2),
+            "posts": posts[:posts_per_trend],
+        })
+
+    top_posts: Dict[str, List[dict]] = {}
+    for platform in POST_PLATFORMS:
+        entries = [post_entry(s, now) for s in signals if s.platform == platform]
+        entries = [e for e in entries if e["per_hour"] is not None]
+        entries.sort(key=_sort_key, reverse=True)
+        for e in entries:
+            e["in_a_trend"] = e["url"] in in_trend_urls
+        if entries:
+            top_posts[platform] = entries[:top_per_platform]
+
+    engines = {}
+    for name, st in (scraper_status or {}).items():
+        engines[name] = {
+            "signals": st.get("signals", 0),
+            "status": ("skipped" if st.get("skipped") else
+                       "failed" if st.get("error") else
+                       "ok" if st.get("signals", 0) else "ok, nothing found"),
+            "detail": st.get("error") or "",
+        }
+
+    return {
+        "niche": niche,
+        "generated_at": now.isoformat(),
+        "total_signals": len(signals),
+        "engines": engines,
+        "trends": trends,
+        "top_posts": top_posts,
+    }
+
+
+# ─── RENDERING ────────────────────────────────────────────────────────────────
+
+def _fmt_num(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K"
+    return str(n)
+
+
+def _post_line(e: dict) -> str:
+    stats = []
+    if e["views"]:
+        stats.append(f"{_fmt_num(e['views'])} views")
+    if e["likes"]:
+        stats.append(f"{_fmt_num(e['likes'])} likes")
+    if e["comments"]:
+        stats.append(f"{_fmt_num(e['comments'])} comments")
+    age = f"{e['age_hours']}h ago" if e["age_hours"] is not None else "age unknown"
+    pace = f", {e['per_hour']}/h" if e["per_hour"] is not None else ""
+    who = f" by {e['author']}" if e["author"] else ""
+    return (f"- **{e['platform_label']} {e['kind']}**{who}: {e['title'] or '(no text)'}\n"
+            f"  {', '.join(stats) or 'no stats'} — {age}{pace}\n  {e['url']}")
+
+
+def render_markdown(report: dict) -> str:
+    out: List[str] = []
+    out.append(f"# Trending now — {report['niche']}")
+    out.append(f"_Generated {report['generated_at']} — {report['total_signals']} live signals collected_\n")
+
+    out.append("## Engines this cycle")
+    if report["engines"]:
+        for name, e in report["engines"].items():
+            detail = f" — {e['detail']}" if e["detail"] else ""
+            out.append(f"- {name}: **{e['status']}** ({e['signals']} signals){detail}")
+    else:
+        out.append("- (no engine status recorded)")
+    out.append("")
+
+    out.append("## Trends")
+    if not report["trends"]:
+        out.append("No trend met the bar this cycle (no cluster of several agreeing signals). "
+                   "That is a real result, not a fallback.\n")
+    for t in report["trends"]:
+        out.append(f"### {t['rank']}. [{t['tier'].upper()}] {t['topic']}  (score {t['score']})")
+        out.append(f"Keywords: {', '.join(t['keywords']) or '-'} · Platforms: {', '.join(t['platforms'])} "
+                   f"· {t['signal_count']} signals · velocity {t['velocity']} · cross-platform {t['cross_platform']}")
+        if t["confirmed_by_search_or_news"]:
+            out.append(f"Also seen in: {', '.join(t['confirmed_by_search_or_news'])}")
+        out.extend(_post_line(p) for p in t["posts"]) if t["posts"] else out.append("(no individual posts — confirmed by search/news only)")
+        out.append("")
+
+    out.append("## Fastest-growing posts per platform (live, not only those in a trend)")
+    if not report["top_posts"]:
+        out.append("None — no platform returned dated posts this cycle.")
+    for platform, entries in report["top_posts"].items():
+        out.append(f"\n### {PLATFORM_LABELS.get(platform, platform)}")
+        for e in entries:
+            tag = "" if e.get("in_a_trend") else "  _(not part of a multi-source trend)_"
+            out.append(_post_line(e) + tag)
+    return "\n".join(out) + "\n"

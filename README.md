@@ -148,15 +148,16 @@ veloci/
 ├── scrapers/
 │   ├── base.py                    ← RawSignal schema + BaseScraper
 │   ├── reddit_scraper.py          ← PRAW (rising + hot + high-ratio new)
-│   ├── youtube_scraper.py         ← YouTube Data API v3 + autocomplete
-│   ├── google_trends_scraper.py   ← pytrends (realtime + related rising)
-│   ├── twitter_scraper.py         ← Tweepy v2 (velocity-aware)
+│   ├── youtube_scraper.py         ← YouTube Data API v3 (trending chart + fresh search, real stats)
+│   ├── google_trends_scraper.py   ← Trending-searches RSS + pytrends (rising queries, spikes)
+│   ├── twitter_scraper.py         ← X API v2 recent search (paid tier; no substitute data)
 │   ├── news_scraper.py            ← RSS + NewsAPI + GDELT
 │   └── instagram_scraper.py       ← Apify, live-only (no fallback data)
 │
 ├── pipeline/
 │   ├── nlp_processor.py           ← Embed → DBSCAN → TF-IDF → VADER
 │   ├── ranker.py                  ← Composite scoring + tier classification
+│   ├── report.py                  ← "Trending now" report: trends + the reels/posts behind them
 │   ├── rate_limiter.py            ← Token bucket + circuit breaker (per-platform)
 │   ├── aggregator.py              ← Orchestrates scrapers → NLP → rank
 │   └── script_generator.py        ← Stage 02: 8 script angles, full export
@@ -179,8 +180,6 @@ cd veloci
 
 pip install -r requirements.txt
 python -m spacy download en_core_web_sm
-python -m nltk.downloader stopwords punkt
-playwright install chromium
 ```
 
 ### 2. Configure API keys
@@ -399,11 +398,15 @@ What it runs:
 
 1. **Instagram Apify can hit credit limits** — The free tier gives ~$5/month in credits (~5K reels). There is no fallback data: when the budget runs out (or `APIFY_TOKEN` is missing) Instagram contributes **zero** signals and logs an error, and the rest of the pipeline keeps running. Runs are paced (`INSTAGRAM_REFRESH_HOURS`, default 48) so 3 niches fit in ~45 runs/month.
 
-2. **Twitter free tier is real** — 500K tweets/month sounds like a lot. At 100 results × 5 queries × 48 cycles/day you're at 240K/day. Scale down queries or move to Basic ($100/mo) if you hit the wall.
+2. **X/Twitter needs a paid API plan** — recent search is not available on the free tier. Without a working `TWITTER_BEARER_TOKEN` the Twitter engine returns nothing and the cycle report lists it as `failed` with the reason. There is no scraped or news-derived stand-in. Basic is ~$100/mo.
 
-3. **Google Trends 429s** — pytrends is unofficial. The 2.5s inter-request delay is conservative and should be fine. If you see 429s, bump `INTER_REQUEST_DELAY` in `config.py`.
+3. **Google Trends 429s** — pytrends is unofficial (the trending-searches RSS works without it). The 2.5s inter-request delay is conservative and should be fine. If you see 429s, bump `INTER_REQUEST_DELAY` in `config.py`.
 
 4. **Embedding on cold start is slow** — `all-MiniLM-L6-v2` downloads ~85MB on first run and loads into RAM (~200MB). Subsequent runs are fast. On a potato machine, give it 30–60s on first cycle.
+
+5. **Live-only means sparse is possible** — an engine that is blocked, over quota or unconfigured contributes zero signals and is reported as such (`python main.py --show --niche <niche>` prints an "Engines this cycle" table). A trend now requires at least two agreeing signals; lone unrelated posts are no longer merged into one big "trend".
+
+6. **Scoring thresholds are uncalibrated** — tier cut-offs (`TREND_TIERS`), `MIN_COMPOSITE_SCORE` and the Instagram quality thresholds were set before any real run. Tune them on the first few real outputs.
 
 ---
 

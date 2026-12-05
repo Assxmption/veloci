@@ -24,9 +24,9 @@ Breaking news on RSS/GDELT = 12-48h lead time on social platform trends.
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+import hashlib
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional
-import email.utils
 
 import aiohttp
 import feedparser
@@ -42,7 +42,7 @@ GDELT_GKG_URL = (
     "https://api.gdeltproject.org/api/v2/doc/doc"
     "?query={query}&mode=artlist&maxrecords=25&format=json"
     "&timespan=360"  # Last 6 hours
-    "&sort=ToneDesc"  # Most positive (shareable) first
+    "&sort=DateDesc"  # Newest first
 )
 
 GDELT_THEMES_URL = (
@@ -50,6 +50,23 @@ GDELT_THEMES_URL = (
     "?query=sourcelang:english&mode=artlist"
     "&maxrecords=50&format=json&timespan=120"
 )
+
+
+# NewsAPI's free plan allows 100 requests/day; stay under it. Counted per UTC day.
+NEWSAPI_DAILY_BUDGET = 80
+_newsapi_usage = {"day": "", "used": 0}
+
+
+def _newsapi_budget_left() -> int:
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if _newsapi_usage["day"] != today:
+        _newsapi_usage.update(day=today, used=0)
+    return NEWSAPI_DAILY_BUDGET - _newsapi_usage["used"]
+
+
+def _stable_id(prefix: str, text: str) -> str:
+    """Process-independent id (Python's hash() is randomised per run)."""
+    return f"{prefix}_{hashlib.md5(text.encode('utf-8')).hexdigest()[:12]}"
 
 
 class NewsScraper(BaseScraper):
@@ -96,21 +113,25 @@ class NewsScraper(BaseScraper):
         )
 
         signals: List[RawSignal] = []
-        for result in results:
+        layer_errors = []
+        for name, result in zip(("rss", "newsapi", "gdelt"), results):
             if isinstance(result, list):
                 signals.extend(result)
             elif isinstance(result, Exception):
-                logger.warning(f"[News] layer failed: {result}")
+                layer_errors.append(name)
+                logger.warning(f"[News] {name} layer failed: {result}")
+
+        if not signals and len(layer_errors) == len(results):
+            raise RuntimeError("every news layer failed (network blocked?)")
 
         logger.info(f"[News] {len(signals)} total signals for niche={niche}")
         return signals
 
     async def _scrape_rss(self, niche: str, feeds: List[str]) -> List[RawSignal]:
-        """Parse RSS/Atom feeds concurrently."""
-        signals: List[RawSignal] = []
+        """Parse RSS/Atom feeds concurrently; summarise any dead feeds in one warning."""
+        failed_feeds: List[str] = []
 
         async def fetch_feed(url: str) -> List[RawSignal]:
-            feed_signals = []
             try:
                 async with aiohttp.ClientSession() as session:
                     async with session.get(
@@ -118,24 +139,32 @@ class NewsScraper(BaseScraper):
                         timeout=aiohttp.ClientTimeout(total=10),
                         headers={"User-Agent": "Mozilla/5.0 (compatible; veloci-bot/1.0)"},
                     ) as resp:
+                        if resp.status != 200:
+                            raise RuntimeError(f"HTTP {resp.status}")
                         content = await resp.text(errors="replace")
 
                 parsed = feedparser.parse(content)
+                if not parsed.entries:
+                    raise RuntimeError("no entries (dead or moved feed?)")
+                sigs = []
                 for entry in parsed.entries[:15]:
                     sig = self._rss_entry_to_signal(entry, niche, url)
                     if sig:
-                        feed_signals.append(sig)
+                        sigs.append(sig)
+                return sigs
             except Exception as e:
-                logger.debug(f"[RSS] fetch failed url={url}: {e}")
-            return feed_signals
+                failed_feeds.append(f"{url} ({e})")
+                return []
 
-        tasks = [fetch_feed(url) for url in feeds]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        for result in results:
-            if isinstance(result, list):
-                signals.extend(result)
-
-        return signals
+        results = await asyncio.gather(*(fetch_feed(u) for u in feeds))
+        if failed_feeds:
+            logger.warning(
+                f"[RSS] {len(failed_feeds)}/{len(feeds)} feeds gave nothing — "
+                "consider removing them from config: " + "; ".join(failed_feeds)
+            )
+        if len(failed_feeds) == len(feeds) and feeds:
+            raise RuntimeError("all RSS feeds failed")
+        return [sig for sigs in results for sig in sigs]
 
     def _rss_entry_to_signal(
         self, entry, niche: str, feed_url: str
@@ -149,22 +178,17 @@ class NewsScraper(BaseScraper):
             summary = getattr(entry, "summary", "")
             tags = [t.get("term", "") for t in getattr(entry, "tags", [])]
 
-            # Parse published date
-            published_at = None
-            if hasattr(entry, "published"):
-                try:
-                    parsed = email.utils.parsedate_to_datetime(entry.published)
-                    published_at = parsed.replace(tzinfo=None)
-                except Exception:
-                    pass
-            if published_at is None and hasattr(entry, "updated_parsed"):
-                if entry.updated_parsed:
-                    published_at = datetime(*entry.updated_parsed[:6])
+            # feedparser normalises dates to UTC struct_time — use those, never
+            # the raw string (whose UTC offset used to be dropped, not applied).
+            parsed_time = getattr(entry, "published_parsed", None) or getattr(entry, "updated_parsed", None)
+            if not parsed_time:
+                return None  # undated article: can't tell how fresh it is
+            published_at = datetime(*parsed_time[:6])
 
             return RawSignal(
                 platform="news_rss",
                 platform_trust=PLATFORM_TRUST["news_rss"],
-                source_id=f"rss_{hash(link) % 999999}",
+                source_id=_stable_id("rss", link or title),
                 url=link or feed_url,
                 title=title,
                 body=summary[:800],
@@ -190,6 +214,10 @@ class NewsScraper(BaseScraper):
         loop = asyncio.get_event_loop()
 
         for kw in keywords[:2]:  # Budget-aware: 2 calls max
+            if _newsapi_budget_left() <= 0:
+                logger.info("[NewsAPI] daily request budget used up — skipping until tomorrow (UTC)")
+                break
+            _newsapi_usage["used"] += 1
             try:
                 response = await loop.run_in_executor(
                     None,
@@ -198,7 +226,7 @@ class NewsScraper(BaseScraper):
                         language="en",
                         sort_by="publishedAt",  # Freshest first
                         page_size=20,
-                        from_param=None,  # Last 24h default
+                        from_param=(datetime.now(timezone.utc) - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%S"),
                     )
                 )
                 for article in response.get("articles", []):
@@ -224,11 +252,13 @@ class NewsScraper(BaseScraper):
                 published_at = datetime.fromisoformat(
                     published_str.replace("Z", "+00:00")
                 ).replace(tzinfo=None)
+            if published_at is None:
+                return None  # undated: can't tell how fresh it is
 
             return RawSignal(
                 platform="news_api",
                 platform_trust=PLATFORM_TRUST["news_api"],
-                source_id=f"newsapi_{hash(article.get('url','')) % 999999}",
+                source_id=_stable_id("newsapi", article.get("url", "") or title),
                 url=article.get("url", ""),
                 title=title,
                 body=(article.get("description") or "")[:500],
@@ -257,7 +287,7 @@ class NewsScraper(BaseScraper):
         signals: List[RawSignal] = []
 
         async with aiohttp.ClientSession() as session:
-            for kw in keywords[:2]:
+            for kw in [k for k in keywords if len(k) >= 3][:2]:  # GDELT rejects very short terms
                 try:
                     url = GDELT_GKG_URL.format(
                         query=kw.replace(" ", "%20")
@@ -300,24 +330,23 @@ class NewsScraper(BaseScraper):
                     published_at = datetime.strptime(published_str, "%Y%m%dT%H%M%SZ")
                 except Exception:
                     pass
-
-            tone = float(article.get("tone", 0))
+            if published_at is None:
+                return None  # undated: can't tell how fresh it is
 
             return RawSignal(
                 platform="gdelt",
                 platform_trust=PLATFORM_TRUST["gdelt"],
-                source_id=f"gdelt_{hash(url) % 999999}",
+                source_id=_stable_id("gdelt", url),
                 url=url,
                 title=title,
                 body="",
                 keywords=[keyword],
-                score=max(0, int(tone * 10)),  # Positive tone → higher score
+                score=0,  # artlist results carry no engagement data
                 published_at=published_at,
                 niche=niche,
                 raw_data={
                     "domain": article.get("domain", ""),
                     "language": article.get("language", ""),
-                    "tone": tone,
                     "keyword": keyword,
                 },
             )

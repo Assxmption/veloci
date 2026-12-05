@@ -25,7 +25,7 @@
 | Scraper | File | API Status | Health | Notes |
 |---|---|---|---|---|
 | Reddit (PRAW) | `reddit_scraper.py` | ❌ API blocked | ❌ Fail | Responsible Builder Policy blocks app creation. Need workaround (RSS/Pushshift) |
-| YouTube (Data API v3) | `youtube_scraper.py` | ✅ Key present | ⏳ Untested | `AIzaSyDLreqllRrxnI8y2-MSA_Ct7D5UA8ZlrQY` in .env |
+| YouTube (Data API v3) | `youtube_scraper.py` | ✅ Key present | ⏳ Untested | key set in `.env` (never commit it) |
 | Google Trends | `google_trends_scraper.py` | ✅ No key needed | ⏳ Untested | pytrends unofficial, watch for 429s |
 | Twitter/X (v2) | `twitter_scraper.py` | ✅ Token present | ⏳ Untested | Free tier, 500K tweets/month cap |
 | NewsAPI | `news_scraper.py` | ✅ Key present | ⏳ Untested | Free tier, 100 req/day |

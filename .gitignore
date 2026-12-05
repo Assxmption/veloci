@@ -48,3 +48,6 @@ models/
 
 # ─── INSTAGRAM CACHE (real Apify items, runtime state) ────────────────
 .instagram_cache.json
+
+# ─── RUNTIME STATE ────────────────────────────────────────────────────
+.apify_budget.json

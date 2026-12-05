@@ -10,7 +10,8 @@ praw>=7.7.0                   # Reddit API
 google-api-python-client>=2.100.0  # YouTube Data API v3
 tweepy>=4.14.0                # Twitter/X API
 pytrends>=4.9.0               # Google Trends (unofficial)
-feedparser>=6.0.0             # RSS feed parsing
+feedparser>=6.0.0             # RSS feed parsing (news + Google trending searches)
+newsapi-python>=0.2.7         # NewsAPI client (optional; needs NEWS_API_KEY)
 httpx>=0.25.0                 # Instagram Apify + GDELT HTTP client
 aiohttp>=3.9.0                # Async HTTP (Reddit, RSS)
 
@@ -18,6 +19,7 @@ aiohttp>=3.9.0                # Async HTTP (Reddit, RSS)
 sentence-transformers>=2.5.0  # Semantic embeddings (all-MiniLM-L6-v2)
 scikit-learn>=1.3.0           # DBSCAN clustering, TF-IDF
 spacy>=3.7.0                  # Named entity recognition
+vaderSentiment>=3.3.2         # Sentiment scoring
 numpy>=1.24.0                 # Numerical computing
 scipy>=1.11.0                 # Scientific computing
 

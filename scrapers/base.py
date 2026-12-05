@@ -105,6 +105,10 @@ class BaseScraper(ABC):
         self.name = name
         self.trust_weight = trust_weight
         self._is_healthy: Optional[bool] = None
+        # Set by safe_scrape: the exception text of the last failed scrape, or
+        # None if it completed. Lets the aggregator tell "failed" from "found
+        # nothing" so circuit breakers can actually trip.
+        self.last_error: Optional[str] = None
 
     @abstractmethod
     async def scrape(self, niche: str, niche_config: dict) -> List[RawSignal]:
@@ -130,11 +134,13 @@ class BaseScraper(ABC):
         Wrapper around scrape() with error handling and rate-limit backoff.
         Always returns a list — never raises to the orchestrator.
         """
+        self.last_error = None
         try:
             signals = await self.scrape(niche, niche_config)
             logger.info(f"[{self.name}] Got {len(signals)} signals for niche={niche}")
             return signals
         except Exception as e:
+            self.last_error = str(e) or type(e).__name__
             logger.error(f"[{self.name}] scrape() failed for niche={niche}: {e}")
             return []
 

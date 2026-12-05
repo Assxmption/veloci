@@ -345,10 +345,20 @@ class NLPProcessor:
         from collections import defaultdict
         import hashlib
 
-        # Group by label
+        # Group by label. DBSCAN labels unclustered points -1; those are NOT a
+        # topic. Merging them (as this code once did) fused every unrelated
+        # leftover signal into one giant "trend" confirmed by many platforms,
+        # which then topped the ranking. They are left out instead: a trend
+        # needs at least CLUSTERING_MIN_SAMPLES signals that genuinely agree.
         groups: Dict[int, List[int]] = defaultdict(list)
+        n_noise = 0
         for idx, label in enumerate(labels):
+            if label == -1:
+                n_noise += 1
+                continue
             groups[label].append(idx)
+        if n_noise:
+            logger.debug(f"[NLP] {n_noise} unclustered signals left out of trends")
 
         clusters: List[TrendCluster] = []
 
@@ -356,9 +366,6 @@ class NLPProcessor:
             group_signals = [signals[i] for i in indices]
             group_texts = [texts[i] for i in indices]
             group_embeddings = embeddings[indices]
-
-            # Singletons (noise) still become clusters — lone signals can still trend
-            # They just get lower cross-platform scores downstream
 
             # Centroid embedding = mean of member embeddings
             centroid = group_embeddings.mean(axis=0)

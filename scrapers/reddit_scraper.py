@@ -1,18 +1,22 @@
 """
 scrapers/reddit_scraper.py
 
-Reddit scraper with dual-mode: PRAW (authenticated) + JSON API (fallback).
-
-The JSON API fallback means this scraper NEVER fails — even without API keys,
-even if Reddit blocks the app, we still get rising/hot signals.
+Reddit scraper with two LIVE access paths: PRAW (authenticated) or the public
+JSON endpoints (no credentials). Both return real posts; neither ever invents
+any. If Reddit refuses every request the scrape raises, so the failure is
+visible (and trips the circuit breaker) instead of passing as "no trends".
 
 KEY INSIGHT: We scrape RISING, not HOT.
     Hot  = already popular, 6-24h behind the trend curve.
     Rising = posts gaining velocity NOW, 6-24h AHEAD of mainstream.
 
-Fallback chain:
+Every signal is labelled with the feed it REALLY came from: posts from /rising
+are "reddit_rising", posts from /hot are "reddit_hot" — even when /rising was
+unavailable and /hot was used in its place.
+
+Access paths:
     1. PRAW (official API, rich data including upvote_ratio, view_count)
-    2. JSON API (reddit.com/r/sub.json — no auth, limited data)
+    2. JSON API (reddit.com/r/sub/<sort>.json — no auth, limited data)
 """
 
 from __future__ import annotations
@@ -24,7 +28,6 @@ from urllib.parse import urlparse
 
 import httpx
 from loguru import logger
-from tenacity import retry, stop_after_attempt, wait_exponential
 
 try:
     import praw
@@ -52,9 +55,8 @@ JSON_USER_AGENT = REDDIT_USER_AGENT or "veloci-bot/1.0 (trend intelligence)"
 
 class RedditScraper(BaseScraper):
     """
-    Scrapes Reddit with automatic PRAW → JSON API fallback.
-    If PRAW auth fails (401/403), seamlessly falls back to the public
-    JSON endpoint which requires no credentials.
+    Scrapes live Reddit posts via PRAW when credentials work, otherwise via
+    the public JSON endpoints (no credentials needed).
     """
 
     def __init__(self):
@@ -65,6 +67,8 @@ class RedditScraper(BaseScraper):
         self._reddit: Optional["praw.Reddit"] = None
         self._praw_available: bool = False
         self._http_client: Optional[httpx.Client] = None
+        self._requests_ok = 0
+        self._requests_failed = 0
 
     def _get_praw_client(self) -> Optional["praw.Reddit"]:
         """Try to initialize PRAW. Returns None if auth fails."""
@@ -129,7 +133,11 @@ class RedditScraper(BaseScraper):
     async def scrape(self, niche: str, niche_config: dict) -> List[RawSignal]:
         loop = asyncio.get_event_loop()
 
-        # Route to PRAW or JSON based on availability
+        # Authenticate PRAW lazily (this is what actually enables it — before,
+        # only health_check did, so PRAW was never used in a normal run).
+        if self._reddit is None and HAS_PRAW and REDDIT_CLIENT_ID:
+            await loop.run_in_executor(None, self._get_praw_client)
+
         if self._praw_available and self._reddit:
             return await loop.run_in_executor(
                 None, self._scrape_praw, niche, niche_config
@@ -150,9 +158,11 @@ class RedditScraper(BaseScraper):
 
         niche_subreddits = niche_config.get("subreddits", [])
         rising_subreddits = niche_config.get("subreddits_rising", niche_subreddits[:5])
+        attempts = failures = 0
 
         # RISING posts (primary signal)
         for sub_name in rising_subreddits:
+            attempts += 1
             try:
                 sub = reddit.subreddit(sub_name)
                 for post in sub.rising(limit=30):
@@ -163,10 +173,12 @@ class RedditScraper(BaseScraper):
                     if sig:
                         signals.append(sig)
             except Exception as e:
+                failures += 1
                 logger.warning(f"[Reddit/PRAW] rising failed for r/{sub_name}: {e}")
 
         # HOT posts (cross-validation)
         for sub_name in niche_subreddits[:8]:
+            attempts += 1
             try:
                 sub = reddit.subreddit(sub_name)
                 for post in sub.hot(limit=15):
@@ -177,7 +189,11 @@ class RedditScraper(BaseScraper):
                     if sig:
                         signals.append(sig)
             except Exception as e:
+                failures += 1
                 logger.warning(f"[Reddit/PRAW] hot failed for r/{sub_name}: {e}")
+
+        if attempts and failures == attempts:
+            raise RuntimeError(f"Reddit (PRAW) failed all {attempts} requests")
 
         logger.info(f"[Reddit/PRAW] {len(signals)} signals for niche={niche}")
         return signals
@@ -238,71 +254,89 @@ class RedditScraper(BaseScraper):
         """
         Scrape via Reddit's public JSON API — no auth needed.
         GET https://www.reddit.com/r/{subreddit}/{sort}.json?limit=N
-        Falls back from /rising → /hot → /new when endpoints return 403.
+
+        /rising is preferred; some networks get 403 on it, in which case /hot
+        is used and those posts are labelled "reddit_hot" (not "rising").
         """
         client = self._get_http_client()
         signals: List[RawSignal] = []
+        self._requests_ok = 0
+        self._requests_failed = 0
+        fetched: dict = {}  # (subreddit, sort) -> posts, so nothing is fetched twice
+
+        def fetch(sub: str, chain: list):
+            key = (sub, tuple(chain))
+            if key not in fetched:
+                sort, posts = self._fetch_json_posts_fallback(client, sub, chain)
+                fetched[key] = (sort, posts)
+                if sort:  # also reusable by a later request for exactly that sort
+                    fetched.setdefault((sub, (sort,)), (sort, posts))
+            return fetched[key]
 
         niche_subreddits = niche_config.get("subreddits", [])
         rising_subreddits = niche_config.get("subreddits_rising", niche_subreddits[:5])
+        seen_ids: set = set()
 
-        # RISING → HOT fallback for early signals
+        def add(post_data: dict, sort: str) -> None:
+            if post_data.get("id") in seen_ids:
+                return
+            platform = "reddit_rising" if sort == "rising" else "reddit_hot"
+            sig = self._json_post_to_signal(
+                post_data, niche, platform, PLATFORM_TRUST[platform]
+            )
+            if sig:
+                seen_ids.add(post_data.get("id"))
+                signals.append(sig)
+
+        # RISING (falls back to hot, honestly labelled)
         for sub_name in rising_subreddits:
             try:
-                # Try /rising first, fall back to /hot if 403
-                posts = self._fetch_json_posts_fallback(client, sub_name, ["rising", "hot"])
+                sort, posts = fetch(sub_name, ["rising", "hot"])
                 for post_data in posts:
-                    sig = self._json_post_to_signal(
-                        post_data, niche, "reddit_rising",
-                        PLATFORM_TRUST["reddit_rising"]
-                    )
-                    if sig:
-                        signals.append(sig)
+                    add(post_data, sort)
             except Exception as e:
                 logger.warning(f"[Reddit/JSON] rising/hot failed for r/{sub_name}: {e}")
 
-        # HOT posts from full subreddit list
+        # HOT posts from the wider subreddit list (cross-validation)
         for sub_name in niche_subreddits[:8]:
             try:
-                posts = self._fetch_json_posts_fallback(client, sub_name, ["hot"])
+                sort, posts = fetch(sub_name, ["hot"])
                 for post_data in posts:
-                    sig = self._json_post_to_signal(
-                        post_data, niche, "reddit_hot",
-                        PLATFORM_TRUST["reddit_hot"]
-                    )
-                    if sig:
-                        signals.append(sig)
+                    add(post_data, sort)
             except Exception as e:
                 logger.warning(f"[Reddit/JSON] hot failed for r/{sub_name}: {e}")
 
-        # NEW posts with high upvote ratio (stealth early signal)
+        # NEW posts that are already well-liked and under 3h old (early signal)
+        now_ts = datetime.now(timezone.utc).timestamp()
         for sub_name in rising_subreddits[:3]:
             try:
-                posts = self._fetch_json_posts_fallback(client, sub_name, ["new"])
+                _, posts = fetch(sub_name, ["new"])
                 for post_data in posts:
-                    ratio = post_data.get("upvote_ratio", 0)
-                    score = post_data.get("score", 0)
                     created = post_data.get("created_utc", 0)
-                    from datetime import datetime, timezone
-                    age_hours = (datetime.now(timezone.utc).timestamp() - created) / 3600 if created else 99
-                    if ratio >= 0.85 and score >= 5 and age_hours <= 3:
-                        sig = self._json_post_to_signal(
-                            post_data, niche, "reddit_rising",
-                            PLATFORM_TRUST["reddit_rising"] * 1.1
-                        )
-                        if sig:
-                            signals.append(sig)
+                    age_hours = (now_ts - created) / 3600 if created else 99
+                    if (post_data.get("upvote_ratio", 0) >= EARLY_SIGNAL_RATIO
+                            and post_data.get("score", 0) >= 5
+                            and age_hours <= 3):
+                        add(post_data, "rising")
             except Exception as e:
                 logger.warning(f"[Reddit/JSON] new scan failed for r/{sub_name}: {e}")
+
+        if self._requests_ok == 0 and self._requests_failed > 0:
+            raise RuntimeError(
+                f"Reddit refused all {self._requests_failed} requests "
+                "(blocked network or rate limit). Set REDDIT_CLIENT_ID / "
+                "REDDIT_CLIENT_SECRET to use the authenticated API."
+            )
 
         logger.info(f"[Reddit/JSON] {len(signals)} signals for niche={niche}")
         return signals
 
-    def _fetch_json_posts_fallback(self, client: httpx.Client, subreddit: str, sort_chain: list, limit: int = 25) -> list:
+    def _fetch_json_posts_fallback(
+        self, client: httpx.Client, subreddit: str, sort_chain: list, limit: int = 25
+    ) -> tuple:
         """
-        Fetch posts from Reddit JSON API with sort-type fallback.
-        /rising returns 403 from some IPs (no auth). Falls back through
-        the sort_chain until one works.
+        Fetch posts for the first sort in `sort_chain` that works.
+        Returns (sort_actually_used, posts); ("", []) if none worked.
         """
         import time
         for sort in sort_chain:
@@ -313,22 +347,23 @@ class RedditScraper(BaseScraper):
 
                 if r.status_code == 429:
                     logger.warning(f"[Reddit/JSON] Rate limited on r/{subreddit}")
-                    return []
-                if r.status_code == 403 and len(sort_chain) > 1:
-                    logger.debug(f"[Reddit/JSON] r/{subreddit}/{sort} 403, trying next sort")
-                    continue
+                    self._requests_failed += 1
+                    return "", []
                 if r.status_code != 200:
                     logger.debug(f"[Reddit/JSON] r/{subreddit}/{sort} returned {r.status_code}")
+                    self._requests_failed += 1
                     continue
 
+                self._requests_ok += 1
                 data = r.json()
                 posts = [child["data"] for child in data.get("data", {}).get("children", [])]
                 if posts:
-                    return posts
+                    return sort, posts
             except Exception as e:
                 logger.debug(f"[Reddit/JSON] r/{subreddit}/{sort} error: {e}")
+                self._requests_failed += 1
                 continue
-        return []
+        return "", []
 
     def _json_post_to_signal(self, post: dict, niche: str, platform: str, trust: float) -> Optional[RawSignal]:
         """Convert a Reddit JSON post dict to a RawSignal."""
@@ -353,9 +388,11 @@ class RedditScraper(BaseScraper):
             ]
 
             created_utc = post.get("created_utc", 0)
+            if not created_utc:
+                return None  # no real publish time -> don't pretend it is new
             published_at = datetime.fromtimestamp(
                 created_utc, tz=timezone.utc
-            ).replace(tzinfo=None) if created_utc else datetime.now(timezone.utc)
+            ).replace(tzinfo=None)
 
             permalink = post.get("permalink", "")
 
@@ -378,7 +415,7 @@ class RedditScraper(BaseScraper):
                     "upvote_ratio": post.get("upvote_ratio", 0),
                     "is_self": post.get("is_self", False),
                     "domain": post.get("domain", ""),
-                    "source": "json_api_fallback",
+                    "source": "json_api",
                 },
             )
         except Exception as e:

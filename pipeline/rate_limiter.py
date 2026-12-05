@@ -151,11 +151,12 @@ TWITTER_BUCKET = TokenBucket(
     refill_rate=5.0 / 3600,     # 5 calls/hour
 )
 
-# NewsAPI: 100 requests/day free tier
-# 3 niches × 1 query × 48 cycles = 144 → cap at ~80/day
+# News: the RSS + GDELT layers are free and unmetered, so this bucket only
+# smooths bursts. NewsAPI's own 100/day free quota is enforced inside
+# NewsScraper (NEWSAPI_DAILY_BUDGET) — it must NOT throttle the whole engine.
 NEWSAPI_BUCKET = TokenBucket(
-    max_tokens=3.0,
-    refill_rate=80.0 / 86400,   # 80 calls/day
+    max_tokens=10.0,
+    refill_rate=1.0,            # 1 call/second
 )
 
 # Google Trends: informal ~30 requests/hour before 429

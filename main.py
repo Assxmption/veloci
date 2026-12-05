@@ -16,7 +16,6 @@ Usage:
   # Install dependencies:
   pip install -r requirements.txt
   python -m spacy download en_core_web_sm
-  playwright install chromium
 
   # Run:
   python main.py
@@ -26,6 +25,9 @@ Usage:
 
   # Run for a specific niche:
   python main.py --niche tech_ai
+
+  # Show the trending reels / posts / videos for a niche (one live cycle):
+  python main.py --show --niche tech_ai
 
 Output:
   Console: ranked trend list per niche
@@ -50,6 +52,7 @@ from loguru import logger
 from config import NICHES, SCRAPE_INTERVAL_MINUTES, LOG_FILE, LOG_LEVEL
 from pipeline.aggregator import TrendAggregator
 from pipeline.nlp_processor import TrendCluster
+from pipeline.report import build_report, render_markdown
 from pipeline.script_generator import ScriptGenerator, ScriptExporter
 from storage.database import Database
 
@@ -323,6 +326,43 @@ async def generate_scripts_for_niche(
     )
 
 
+# ─── SHOW: TRENDING REELS & POSTS FOR A NICHE ────────────────────────────────
+
+async def show_trending(niche: str, output_dir: str = "output") -> None:
+    """
+    Run one live cycle for `niche`, print the ranked trends together with the
+    actual trending reels / posts / videos behind them, and save the same
+    report as Markdown + JSON in output_dir. Nothing here is generated: if an
+    engine returned nothing, the report's "Engines" section says so.
+    """
+    if niche not in NICHES:
+        raise SystemExit(f"Unknown niche '{niche}'. Configured niches: {list(NICHES)}")
+
+    trends = await aggregator.run_cycle(niche)
+    if trends:
+        await db.save_trends(trends)
+        await db.save_signals(trends)
+
+    report = build_report(
+        niche,
+        trends,
+        aggregator.last_signals.get(niche, []),
+        aggregator.scraper_status,
+    )
+    markdown = render_markdown(report)
+    print("\n" + markdown)
+
+    os.makedirs(output_dir, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    md_path = os.path.join(output_dir, f"trending_{niche}_{ts}.md")
+    json_path = os.path.join(output_dir, f"trending_{niche}_{ts}.json")
+    with open(md_path, "w", encoding="utf-8") as f:
+        f.write(markdown)
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2, ensure_ascii=False, default=str)
+    logger.info(f"Report saved: {md_path} and {json_path}")
+
+
 # ─── ENTRY POINT ─────────────────────────────────────────────────────────────
 
 async def main():
@@ -341,6 +381,9 @@ async def main():
                         help="Generate video scripts and export to this directory")
     parser.add_argument("--scripts-per-trend", type=int, default=4,
                         help="Number of scripts to generate per trend (default: 4)")
+    parser.add_argument("--show", action="store_true",
+                        help="Run one live cycle for --niche and show the trending "
+                             "reels/posts behind each trend (saved to output/)")
     parser.add_argument("--status", action="store_true",
                         help="Show per-scraper health status table")
     args = parser.parse_args()
@@ -354,6 +397,13 @@ async def main():
         for scraper, status in health.items():
             icon = "✓" if status == "OK" else "✗"
             print(f"  {icon} {scraper:20s} {status}")
+        await db.close()
+        return
+
+    if args.show:
+        if not args.niche:
+            raise SystemExit(f"--show needs --niche. Configured niches: {list(NICHES)}")
+        await show_trending(args.niche, args.output or "output")
         await db.close()
         return
 

@@ -17,10 +17,11 @@ Then classifies each cluster into a tier:
   trending  → still viable, saturating
   saturated → discard
 
-The velocity calculation is the most important.
-We compare mentions in the last 1h vs the previous N-1h.
-A trend that's accelerating is more valuable than one that's
-just popular.
+The velocity calculation is the most important. It uses each signal's REAL
+publish time (never the time we scraped it): mentions in the last few hours
+against the rate over the rest of the day. A trend that's accelerating is more
+valuable than one that's just popular. Signals with no publish time (e.g. a
+search-interest reading) never count towards velocity.
 """
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ from typing import List, Optional, Dict
 from loguru import logger
 
 from config import (
-    WEIGHTS, PLATFORM_TRUST, TREND_TIERS,
+    WEIGHTS, PLATFORM_TRUST, PLATFORM_FAMILY, TREND_TIERS,
     MIN_COMPOSITE_SCORE, MAX_TRENDS_PER_NICHE,
     INSTAGRAM_MIN_CONFIRMING_ACCOUNTS, INSTAGRAM_MIN_POST_QUALITY,
     INSTAGRAM_MIN_RELEVANCE,
@@ -72,9 +73,6 @@ class TrendRanker:
         for cluster in clusters:
             self._score_cluster(cluster, historical_clusters or [])
 
-        for cluster in clusters:
-            self._score_cluster(cluster, historical_clusters or [])
-
         # Filter by minimum composite score
         valid = [c for c in clusters if c.composite_score >= MIN_COMPOSITE_SCORE]
 
@@ -104,8 +102,10 @@ class TrendRanker:
         # 2. Cross-platform score
         cluster.cross_platform_score = self._compute_cross_platform(cluster)
 
-        # 3. Novelty — already set by NLPProcessor, just ensure bounds
-        cluster.novelty_score = max(0.0, min(1.0, cluster.novelty_score))
+        # 3. Novelty = similarity-to-covered-content (NLPProcessor) x freshness
+        cluster.novelty_score = round(
+            max(0.0, min(1.0, cluster.novelty_score)) * self._compute_freshness(cluster), 4
+        )
 
         # 4. Sentiment — already set by NLPProcessor
         cluster.sentiment_score = max(0.0, min(1.0, cluster.sentiment_score))
@@ -123,70 +123,102 @@ class TrendRanker:
         )
         cluster.composite_score = round(min(cluster.composite_score, 1.0), 4)
 
+    # Velocity windows (hours). "Recent" is compared with the rate over the
+    # rest of the 24h the aggregator keeps.
+    VELOCITY_RECENT_H = 3.0
+    VELOCITY_WINDOW_H = 24.0
+
+    @staticmethod
+    def _signal_ages_hours(cluster: TrendCluster, now: datetime) -> List[float]:
+        """Ages (hours) of the cluster's signals that have a real publish time."""
+        ages: List[float] = []
+        for s in cluster.sources:
+            t = s.published_at
+            if t is None:
+                continue
+            if t.tzinfo is None:
+                t = t.replace(tzinfo=timezone.utc)
+            ages.append(max((now - t).total_seconds() / 3600.0, 0.0))
+        return ages
+
     def _compute_velocity(
         self,
         cluster: TrendCluster,
         historical: List[TrendCluster],
+        now: Optional[datetime] = None,
     ) -> float:
         """
-        Velocity = relative growth of mentions over last two time windows.
+        Velocity = how much faster the topic is being talked about now than
+        earlier in the day, weighted by how much evidence there is.
 
-        Formula:
-          current_window = signals published in last 1h
-          previous_window = signals published 1-4h ago
-          velocity = log(1 + current/max(1, previous)) / log(10)  → 0-1 scale
+          recent_rate  = signals published in the last 3h / 3
+          earlier_rate = signals published 3-24h ago / 21
+          acceleration = log(1 + recent_rate / earlier_rate) / log(11)   (0-1)
+          evidence     = log(1 + recent) / log(6)                        (0-1)
+          velocity     = acceleration x evidence
 
-        If no historical data: use internal signal distribution
-        (clusters with more RECENT signals score higher).
+        A steady topic (same rate all day) scores low however big it is; a topic
+        with several brand-new signals and little before them scores high; a
+        topic that has gone quiet scores ~0.1.
         """
-        now = datetime.now(timezone.utc)
-        one_hour_ago = now - timedelta(hours=1)
-        four_hours_ago = now - timedelta(hours=4)
+        now = now or datetime.now(timezone.utc)
+        ages = self._signal_ages_hours(cluster, now)
+        if not ages:
+            return 0.0  # no timing information, so no evidence of acceleration
 
-        # Count signals in windows
-        recent = sum(
-            1 for s in cluster.sources
-            if s.scraped_at >= one_hour_ago
-        )
-        previous = sum(
-            1 for s in cluster.sources
-            if four_hours_ago <= s.scraped_at < one_hour_ago
-        )
+        recent = sum(1 for a in ages if a <= self.VELOCITY_RECENT_H)
+        earlier = sum(1 for a in ages if self.VELOCITY_RECENT_H < a <= self.VELOCITY_WINDOW_H)
+        earlier_window = self.VELOCITY_WINDOW_H - self.VELOCITY_RECENT_H
 
-        # Baseline velocity from raw mention count (log-scaled)
-        base = math.log1p(len(cluster.sources)) / math.log1p(50)
-
-        if recent == 0 and previous == 0:
-            return base * 0.3
-
-        if previous == 0:
-            # All signals are new — extremely fast-moving
-            velocity = min(math.log1p(recent * 5) / math.log1p(25), 1.0)
+        if recent == 0:
+            velocity = 0.1
         else:
-            ratio = recent / max(previous, 1)
-            velocity = min(math.log1p(ratio * 3) / math.log1p(10), 1.0)
+            recent_rate = recent / self.VELOCITY_RECENT_H
+            earlier_rate = max(earlier / earlier_window, 1.0 / earlier_window)
+            acceleration = min(math.log1p(recent_rate / earlier_rate) / math.log(11), 1.0)
+            evidence = min(math.log1p(recent) / math.log(6), 1.0)
+            velocity = acceleration * evidence
 
-        # Cross-validate with historical data if available
+        # Growth since the previous cycle for the same topic
         if historical:
             prev_cluster = self._find_matching_cluster(cluster, historical)
             if prev_cluster:
-                # How much did cross-platform score grow?
                 growth = len(cluster.sources) - len(prev_cluster.sources)
-                historical_boost = min(growth / 10, 0.3)
-                velocity = min(velocity + historical_boost, 1.0)
+                velocity = min(velocity + max(min(growth / 10, 0.3), 0.0), 1.0)
 
         return round(velocity, 4)
 
+    def _compute_freshness(
+        self, cluster: TrendCluster, now: Optional[datetime] = None
+    ) -> float:
+        """
+        How early in its life the topic is: 1.0 when the median signal is under
+        3h old, falling linearly to 0.1 at 24h. Unknown timing = 0.5.
+        """
+        now = now or datetime.now(timezone.utc)
+        ages = sorted(self._signal_ages_hours(cluster, now))
+        if not ages:
+            return 0.5
+        median = ages[len(ages) // 2]
+        if median <= self.VELOCITY_RECENT_H:
+            return 1.0
+        span = self.VELOCITY_WINDOW_H - self.VELOCITY_RECENT_H
+        return round(max(0.1, 1.0 - 0.9 * (median - self.VELOCITY_RECENT_H) / span), 4)
+
     def _compute_cross_platform(self, cluster: TrendCluster) -> float:
         """
-        Cross-platform score = weighted count of distinct platforms confirming the topic.
+        Cross-platform score = weighted count of distinct platform FAMILIES
+        confirming the topic.
 
-        More platforms = higher confidence it's a real trend (not just Reddit noise).
-        Each platform contributes its trust weight, capped at 1.0 total.
+        More independent sources = higher confidence it's a real trend (not just
+        Reddit noise). Reddit hot+rising, or RSS+NewsAPI+GDELT, are one family
+        each (config.PLATFORM_FAMILY) and count once, at their best trust weight.
         """
-        seen_platforms = set()
-        total_weight = 0.0
-        max_possible = sum(sorted(PLATFORM_TRUST.values(), reverse=True)[:4])
+        family_trust: Dict[str, float] = {}
+        for p, trust in PLATFORM_TRUST.items():
+            fam = PLATFORM_FAMILY.get(p, p)
+            family_trust[fam] = max(family_trust.get(fam, 0.0), trust)
+        max_possible = sum(sorted(family_trust.values(), reverse=True)[:4])
 
         # Instagram only confirms a topic when several DISTINCT accounts have
         # trustworthy, on-topic posts in the cluster. One account — or a few
@@ -197,17 +229,16 @@ class TrendRanker:
             min_relevance=INSTAGRAM_MIN_RELEVANCE,
         ) >= INSTAGRAM_MIN_CONFIRMING_ACCOUNTS
 
+        best: Dict[str, float] = {}
         for signal in cluster.sources:
             platform = signal.platform
-            if platform in seen_platforms:
-                continue
             if platform == "instagram_reels" and not instagram_confirmed:
                 continue
-            seen_platforms.add(platform)
+            fam = PLATFORM_FAMILY.get(platform, platform)
             trust = PLATFORM_TRUST.get(platform, 0.65)
-            total_weight += trust
+            best[fam] = max(best.get(fam, 0.0), trust)
 
-        score = total_weight / max_possible
+        score = sum(best.values()) / max_possible
         return round(min(score, 1.0), 4)
 
     def _compute_engagement_potential(self, cluster: TrendCluster) -> float:

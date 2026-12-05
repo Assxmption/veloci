@@ -1,7 +1,7 @@
 """
 pipeline/aggregator.py
 
-The aggregator orchestrates all 8 scrapers in parallel,
+The aggregator orchestrates all 6 scraper engines in parallel,
 deduplicates signals, and feeds the NLP pipeline.
 
 Run order per cycle:
@@ -13,8 +13,9 @@ Run order per cycle:
   6. Feed to TrendRanker → ranked TrendCluster list
   7. Persist to DB, return results
 
-Handles scraper failures gracefully — if TikTok's browser
-crashes, the other 7 scrapers continue unaffected.
+Handles scraper failures gracefully — if one engine is blocked or
+out of quota, the others continue unaffected, and the failure is recorded
+(scraper_status, circuit breakers) rather than hidden.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from loguru import logger
 
@@ -63,9 +64,17 @@ class TrendAggregator:
         self.nlp = NLPProcessor()
         self.ranker = TrendRanker()
 
-        # Cache for novelty comparison
-        self._recent_embeddings: List = []
-        self._previous_clusters: List[TrendCluster] = []
+        # Per-niche state. Kept separate so one niche's trends are never
+        # compared with another niche's when measuring growth.
+        self._previous_clusters: Dict[str, List[TrendCluster]] = {}
+        # Every signal that survived dedup + age filtering in the last cycle of
+        # each niche — lets reports list individual trending posts/reels even
+        # when they didn't land in a multi-source cluster.
+        self.last_signals: Dict[str, List[RawSignal]] = {}
+        # Per-engine outcome of the most recent cycle: {engine: {"signals": n,
+        # "error": str|None, "skipped": bool}} — so reports can say which
+        # engines delivered and which didn't, instead of hiding failures.
+        self.scraper_status: Dict[str, dict] = {}
 
     async def run_cycle(
         self, niche: str
@@ -97,6 +106,8 @@ class TrendAggregator:
         # 3. Filter by age
         signals = self._filter_by_age(signals)
         logger.info(f"[Aggregator] {len(signals)} signals after age filter")
+
+        self.last_signals[niche] = list(signals)
 
         if not signals:
             logger.warning(f"[Aggregator] No valid signals for niche={niche}")
@@ -136,23 +147,20 @@ class TrendAggregator:
             )
 
         # 4. NLP: embed, cluster, extract keywords
-        clusters = self.nlp.process(
-            signals,
-            existing_embeddings=self._recent_embeddings,
-        )
+        # No "already covered" embeddings are passed: last cycle's trends are
+        # NOT content we've published, and treating them as such made any trend
+        # that lasted more than one cycle look stale and vanish. Freshness is
+        # scored from real publish times in the ranker instead.
+        clusters = self.nlp.process(signals)
 
         # 5. Rank
         ranked = self.ranker.rank(
             clusters,
-            historical_clusters=self._previous_clusters,
+            historical_clusters=self._previous_clusters.get(niche, []),
         )
 
-        # 6. Update caches
-        self._previous_clusters = ranked
-        self._recent_embeddings = [
-            c.centroid_embedding for c in ranked
-            if c.centroid_embedding is not None
-        ]
+        # 6. Remember this niche's trends for next cycle's growth comparison
+        self._previous_clusters[niche] = ranked
 
         elapsed = (datetime.now(timezone.utc) - start).total_seconds()
         logger.info(
@@ -163,7 +171,8 @@ class TrendAggregator:
 
     async def run_all_niches(self) -> dict:
         """
-        Run cycles for all configured niches concurrently.
+        Run cycles for all configured niches, one after another (each cycle
+        already runs every scraper concurrently).
 
         Returns:
             Dict mapping niche → list of ranked TrendClusters
@@ -194,16 +203,27 @@ class TrendAggregator:
             allowed = await check_rate_limit(name)
             if not allowed:
                 logger.info(f"[Aggregator] {name}: rate-limited or circuit open — skipping")
+                self.scraper_status[name] = {"signals": 0, "error": "rate-limited or circuit open", "skipped": True}
                 return []
             try:
                 signals = await scraper.safe_scrape(niche, niche_config)
-                report_success(name)
+                self.scraper_status[name] = {
+                    "signals": len(signals), "error": scraper.last_error, "skipped": False,
+                }
+                # safe_scrape never raises; it records the failure instead.
+                # An empty list with no error is a success ("nothing found").
+                if scraper.last_error:
+                    report_failure(name)
+                else:
+                    report_success(name)
                 return signals
             except Exception as e:
                 report_failure(name)
+                self.scraper_status[name] = {"signals": 0, "error": str(e), "skipped": False}
                 logger.warning(f"[Aggregator] {name} failed: {e}")
                 return []
 
+        self.scraper_status = {}
         tasks = {
             name: _guarded_scrape(name, scraper)
             for name, scraper in self.scrapers.items()

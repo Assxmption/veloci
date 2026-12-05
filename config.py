@@ -86,7 +86,7 @@ NICHES: dict = {
         "youtube_categories": ["28"],            # Science & Technology
         "youtube_region_codes": ["US", "IN", "GB"],
         "youtube_search_terms": [
-            "AI news 2025", "ChatGPT update", "tech startup", "machine learning",
+            "AI news", "ChatGPT update", "tech startup", "machine learning",
         ],
         "twitter_queries": [
             "AI", "ChatGPT", "OpenAI", "tech startup", "LLM", "Anthropic",
@@ -121,7 +121,7 @@ NICHES: dict = {
         "youtube_categories": ["25"],
         "youtube_region_codes": ["US", "GB", "IN"],
         "youtube_search_terms": [
-            "stock market today", "crypto news", "investing 2025", "market crash",
+            "stock market today", "crypto news", "investing", "market crash",
         ],
         "twitter_queries": [
             "stock market", "crypto", "inflation", "Fed rate", "earnings",
@@ -133,7 +133,6 @@ NICHES: dict = {
         ],
         "rss_feeds": [
             "https://www.cnbc.com/id/100003114/device/rss/rss.html",
-            "https://feeds.reuters.com/reuters/businessNews",
             "https://rss.nytimes.com/services/xml/rss/nyt/Business.xml",
             "https://www.marketwatch.com/rss/topstories",
         ],
@@ -178,7 +177,7 @@ NICHES: dict = {
         ],
         "youtube_region_codes": ["US", "IN", "GB", "AU", "BR", "KR", "JP"],
         "youtube_search_terms": [
-            "viral video 2025", "funny moments", "movie review 2025",
+            "viral video", "funny moments", "movie review",
             "new music video", "gaming highlights", "sports highlights",
             "meme compilation", "satisfying video", "Bollywood trailer",
             "K-pop comeback", "anime moments", "prank video",
@@ -235,9 +234,19 @@ PLATFORM_TRUST = {
     "news_rss":              0.83,  # Breaking news = early social signal
     "news_api":              0.78,
     "youtube_trending":      0.75,  # Slight lag but high-engagement validation
+    "youtube_search":        0.64,  # Fresh videos on niche terms (not a chart)
     "instagram_reels":       0.73,  # Engagement validation — confirms virality
     "reddit_hot":            0.65,  # Already established, lower novelty
     "gdelt":                 0.68,  # Global events, useful for context
+}
+
+# Platforms that are one real-world source seen through several feeds. Cross-
+# platform confirmation counts each FAMILY once, so Reddit "hot" + "rising", or
+# RSS + NewsAPI + GDELT, can't pose as several independent confirmations.
+PLATFORM_FAMILY = {
+    "reddit_rising": "reddit", "reddit_hot": "reddit",
+    "news_rss": "news", "news_api": "news", "gdelt": "news",
+    "youtube_trending": "youtube", "youtube_search": "youtube",
 }
 
 # Tier classification by composite score
@@ -291,6 +300,10 @@ INSTAGRAM_MIN_RELEVANCE           = 0.35  # Min similarity of a post to its clus
 # Per-platform override of the aggregator's global 24h signal age limit.
 PLATFORM_MAX_AGE_HOURS = {
     "instagram_reels": INSTAGRAM_MAX_POST_AGE_HOURS,
+    # The YouTube "most popular" chart is made of videos that are typically
+    # 1-3 days old; the global 24h limit would discard nearly all of it.
+    "youtube_trending": 72,
+    "youtube_search": 48,
 }
 
 # ─── GOOGLE TRENDS ────────────────────────────────────────────────────────────
