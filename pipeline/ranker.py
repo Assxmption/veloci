@@ -33,9 +33,12 @@ from loguru import logger
 
 from config import (
     WEIGHTS, PLATFORM_TRUST, TREND_TIERS,
-    MIN_COMPOSITE_SCORE, MAX_TRENDS_PER_NICHE
+    MIN_COMPOSITE_SCORE, MAX_TRENDS_PER_NICHE,
+    INSTAGRAM_MIN_CONFIRMING_ACCOUNTS, INSTAGRAM_MIN_POST_QUALITY,
+    INSTAGRAM_MIN_RELEVANCE,
 )
 from pipeline.nlp_processor import TrendCluster
+from scrapers.post_quality import confirming_accounts
 
 
 class TrendRanker:
@@ -185,9 +188,20 @@ class TrendRanker:
         total_weight = 0.0
         max_possible = sum(sorted(PLATFORM_TRUST.values(), reverse=True)[:4])
 
+        # Instagram only confirms a topic when several DISTINCT accounts have
+        # trustworthy, on-topic posts in the cluster. One account — or a few
+        # stuffed or off-topic posts — earns no cross-platform credit.
+        instagram_confirmed = confirming_accounts(
+            [s for s in cluster.sources if s.platform == "instagram_reels"],
+            min_quality=INSTAGRAM_MIN_POST_QUALITY,
+            min_relevance=INSTAGRAM_MIN_RELEVANCE,
+        ) >= INSTAGRAM_MIN_CONFIRMING_ACCOUNTS
+
         for signal in cluster.sources:
             platform = signal.platform
             if platform in seen_platforms:
+                continue
+            if platform == "instagram_reels" and not instagram_confirmed:
                 continue
             seen_platforms.add(platform)
             trust = PLATFORM_TRUST.get(platform, 0.65)

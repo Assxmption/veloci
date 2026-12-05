@@ -31,7 +31,7 @@ def iso(hours_ago: float) -> str:
 def good_item(code="DK5d7dWpM2t", hours_ago=5, **extra):
     item = {
         "url": f"https://www.instagram.com/reel/{code}/",
-        "caption": "OpenAI just shipped a new model\nDetails inside #openai #ai",
+        "caption": f"OpenAI just shipped a new model {code}\nDetails inside #openai #ai",
         "likesCount": 1200, "commentsCount": 40, "videoViewCount": 90000,
         "timestamp": iso(hours_ago), "ownerUsername": "someone",
         "type": "Video", "hashtags": ["openai"],
@@ -117,7 +117,7 @@ class InstagramScraperTests(unittest.TestCase):
         self.assertEqual(s.provenance, "live")
         self.assertEqual(s.platform, "instagram_reels")
         self.assertEqual(s.views, 90000)
-        self.assertEqual(s.title, "OpenAI just shipped a new model")
+        self.assertEqual(s.title, "OpenAI just shipped a new model DK5d7dWpM2t")
         self.assertIsNotNone(s.published_at)
         self.assertIsNotNone(s.published_at.tzinfo)
         age_h = (datetime.now(timezone.utc) - s.published_at).total_seconds() / 3600
@@ -151,6 +151,65 @@ class InstagramScraperTests(unittest.TestCase):
         ]
         signals = self.run_scrape(self.make(items)[0])
         self.assertEqual(len(signals), 2)
+
+    # ── caption / hashtag noise ──────────────────────────────────────────────
+
+    def test_hashtags_are_kept_out_of_title_and_body(self):
+        s = self.run_scrape(self.make([good_item()])[0])[0]
+        self.assertNotIn("#", s.title + s.body)
+        self.assertIn("openai", s.hashtags)  # still available as metadata
+        self.assertEqual(s.quality, 1.0)
+
+    def test_hashtag_only_caption_is_dropped(self):
+        item = good_item(caption="#ai #openai #gpt5 #chatgpt #tech", hashtags=[])
+        self.assertEqual(self.run_scrape(self.make([item])[0]), [])
+
+    def test_heavily_stuffed_post_is_dropped(self):
+        tags = " ".join(f"#topic{chr(97 + i)}{chr(97 + i)}" for i in range(25))
+        item = good_item(caption=f"watch this {tags}", hashtags=[])
+        self.assertEqual(self.run_scrape(self.make([item])[0]), [])
+
+    def test_moderately_stuffed_post_is_kept_but_downweighted_and_tags_ignored(self):
+        tags = " ".join(f"#tag{chr(97 + i)}{chr(97 + i)}" for i in range(12))
+        body = "this new model changes how teams ship software every single week now"
+        item = good_item(caption=f"{body} {tags}", hashtags=[])
+        s = self.run_scrape(self.make([item])[0])[0]
+        self.assertLess(s.quality, 1.0)
+        self.assertGreater(s.quality, ig.INSTAGRAM_MIN_POST_QUALITY)
+        self.assertEqual(s.hashtags, [], "a stuffed post's hashtags must not be trusted")
+        self.assertTrue(s.raw_data["hashtags_stuffed"])
+
+    def test_quality_scales_engagement(self):
+        tags = " ".join(f"#tag{chr(97 + i)}{chr(97 + i)}" for i in range(12))
+        stuffed = good_item("StuffedCode1", caption=f"this new model changes how teams ship software every week {tags}", hashtags=[])
+        clean = good_item("CleanCode123", caption="a different caption about shipping software with the new model")
+        scraper = self.make([stuffed, clean])[0]
+        by_code = {s.source_id: s for s in self.run_scrape(scraper)}
+        self.assertLess(by_code["StuffedCode1"].engagement_score,
+                        by_code["CleanCode123"].engagement_score)
+
+    def test_copied_captions_keep_only_the_highest_engagement_copy(self):
+        caption = "Breaking: huge announcement that everyone is talking about today"
+        items = [
+            good_item("CopyOne1111", caption=caption, likesCount=100, ownerUsername="a"),
+            good_item("CopyTwo2222", caption=caption + " #fyp", likesCount=9000, ownerUsername="b"),
+            good_item("CopyThree33", caption=caption.upper(), likesCount=50, ownerUsername="c"),
+        ]
+        signals = self.run_scrape(self.make(items)[0])
+        self.assertEqual([s.source_id for s in signals], ["CopyTwo2222"])
+
+    def test_on_a_tie_the_cleaner_copy_of_a_duplicate_is_kept(self):
+        tags = " ".join(f"#tag{chr(97 + i)}{chr(97 + i)}" for i in range(12))
+        words = "this new model changes how teams ship software every week"
+        items = [good_item("StuffedCode1", caption=f"{words} {tags}", hashtags=[]),
+                 good_item("CleanCode123", caption=words)]
+        signals = self.run_scrape(self.make(items)[0])
+        self.assertEqual([s.source_id for s in signals], ["CleanCode123"])
+
+    def test_short_captions_are_not_treated_as_duplicates(self):
+        items = [good_item("ShortOne111", caption="Wow", ownerUsername="a"),
+                 good_item("ShortTwo222", caption="Wow", ownerUsername="b")]
+        self.assertEqual(len(self.run_scrape(self.make(items)[0])), 2)
 
     # ── cache + budget ───────────────────────────────────────────────────────
 

@@ -47,10 +47,20 @@ from loguru import logger
 from config import (
     APIFY_TOKEN,
     INSTAGRAM_MAX_POST_AGE_HOURS,
+    INSTAGRAM_MAX_TRUSTED_HASHTAGS,
+    INSTAGRAM_MIN_POST_QUALITY,
     INSTAGRAM_REFRESH_HOURS,
     PLATFORM_TRUST,
 )
 from scrapers.base import BaseScraper, RawSignal
+from scrapers.post_quality import (
+    body_word_count,
+    extract_hashtags,
+    find_duplicate_posts,
+    split_title_body,
+    strip_markup,
+    stuffing_quality,
+)
 
 # ─── APIFY ───────────────────────────────────────────────────────────────────
 # NOTE: the Apify REST API uses "~" (not "/") between user and actor name.
@@ -490,12 +500,19 @@ class InstagramScraper(BaseScraper):
         provenance: str,
         cache_age_hours: float,
     ) -> Tuple[List[RawSignal], Dict[str, int]]:
-        """Validate and map Apify items. Items that can't be verified are dropped."""
+        """
+        Validate, quality-score and map Apify items. Anything that can't be
+        verified, is noise, or is a copy of another post is dropped and counted.
+        """
         now = datetime.now(timezone.utc)
         cutoff = now - timedelta(hours=self._max_post_age_hours)
-        stats = {"bad_url": 0, "bad_timestamp": 0, "stale": 0, "no_text": 0}
-        signals: List[RawSignal] = []
+        stats = {
+            "bad_url": 0, "bad_timestamp": 0, "stale": 0,
+            "no_text": 0, "low_quality": 0, "duplicate": 0,
+        }
 
+        # Pass 1: per-post checks.
+        candidates: List[dict] = []
         for item in items:
             url = self._post_url(item)
             if not url:
@@ -508,52 +525,90 @@ class InstagramScraper(BaseScraper):
             if published_at < cutoff:
                 stats["stale"] += 1
                 continue
-            signal = self._apify_item_to_signal(
-                item, niche, url, published_at, provenance, cache_age_hours
-            )
-            if signal is None:
+            prep = self._assess_text(item)
+            if prep is None:
                 stats["no_text"] += 1
                 continue
-            signals.append(signal)
+            if prep["quality"] < INSTAGRAM_MIN_POST_QUALITY:
+                stats["low_quality"] += 1
+                continue
+            prep.update(item=item, url=url, published_at=published_at)
+            candidates.append(prep)
 
+        # Pass 2: drop copy-pasted captions (keep the highest-engagement copy).
+        dupes = find_duplicate_posts(
+            [c["caption_body"] for c in candidates],
+            # Quality-weighted, so on a tie the cleaner copy is the one kept.
+            [c["engagement"] * c["quality"] for c in candidates],
+        )
+        stats["duplicate"] = len(dupes)
+
+        signals = [
+            self._build_signal(c, niche, provenance, cache_age_hours)
+            for i, c in enumerate(candidates) if i not in dupes
+        ]
         return signals, {k: v for k, v in stats.items() if v}
 
-    def _apify_item_to_signal(
-        self,
-        item: dict,
-        niche: str,
-        url: str,
-        published_at: datetime,
-        provenance: str,
-        cache_age_hours: float,
-    ) -> Optional[RawSignal]:
-        """Convert one validated Apify item to a RawSignal."""
+    @staticmethod
+    def _assess_text(item: dict) -> Optional[dict]:
+        """
+        Score one post's caption. Returns None if it has no usable text at all.
+
+        Hashtags are removed from the text that gets embedded (they are kept as
+        metadata only when the post isn't stuffed), so a caption can't borrow a
+        trending topic just by listing its hashtags.
+        """
         caption = item.get("caption", "") or ""
-        alt_text = item.get("alt", "") or ""
-        text_source = caption or alt_text
-        if not text_source.strip():
-            return None
+        alt_text = (item.get("alt", "") or "").strip()
 
-        # ── Hashtags (explicit field + caption) ──────────────────────────────
-        hashtags: List[str] = []
-        raw_hashtags = item.get("hashtags", [])
-        if isinstance(raw_hashtags, list):
-            for tag in raw_hashtags:
-                t = str(tag).strip().lower().strip("#")
-                if t and t not in INSTA_NOISE_TAGS and len(t) >= 3 and t not in hashtags:
-                    hashtags.append(t)
-        for tag in re.findall(r"#(\w{3,})", caption):
-            t = tag.lower()
-            if t not in INSTA_NOISE_TAGS and t not in hashtags:
-                hashtags.append(t)
+        all_tags = extract_hashtags(caption, item.get("hashtags"))
+        caption_body = strip_markup(caption)
+        words = body_word_count(caption)
 
-        # ── Engagement ───────────────────────────────────────────────────────
+        if words == 0 and not alt_text:
+            return None  # empty, or hashtags only
+
+        quality = stuffing_quality(len(all_tags), words, INSTAGRAM_MAX_TRUSTED_HASHTAGS)
+        text_for_title = caption_body
+        if words == 0:
+            # Alt text only (no caption words): usable as text but weak evidence.
+            text_for_title = alt_text
+            quality *= 0.5
+
+        stuffed = len(all_tags) > INSTAGRAM_MAX_TRUSTED_HASHTAGS
+        trusted_tags: List[str] = []
+        if not stuffed:
+            trusted_tags = [
+                t for t in sorted(all_tags)
+                if len(t) >= 3 and t not in INSTA_NOISE_TAGS
+            ]
+
         likes = int(item.get("likesCount", 0) or item.get("likes", 0) or 0)
         comments = int(item.get("commentsCount", 0) or item.get("comments", 0) or 0)
         views = int(
             item.get("videoViewCount", 0) or item.get("videoPlayCount", 0)
             or item.get("viewCount", 0) or item.get("views", 0) or 0
         )
+        return {
+            "caption_body": caption_body,
+            "text_for_title": text_for_title,
+            "n_hashtags": len(all_tags),
+            "stuffed": stuffed,
+            "trusted_tags": trusted_tags,
+            "quality": round(quality, 3),
+            "likes": likes, "comments": comments, "views": views,
+            "engagement": likes + comments * 5 + views * 0.01,
+        }
+
+    def _build_signal(
+        self,
+        c: dict,
+        niche: str,
+        provenance: str,
+        cache_age_hours: float,
+    ) -> RawSignal:
+        """Build a RawSignal from an assessed candidate."""
+        item = c["item"]
 
         # ── Tagged users (authority signal) ──────────────────────────────────
         tagged_users: List[dict] = []
@@ -569,45 +624,38 @@ class InstagramScraper(BaseScraper):
                 if verified:
                     verified_tags.append(tu["username"])
 
-        # ── Title / body ─────────────────────────────────────────────────────
-        lines = [ln for ln in text_source.split("\n") if ln.strip()]
-        title_line = lines[0][:120] if lines else url
-        body_parts = []
-        if len(lines) > 1:
-            body_parts.append("\n".join(lines[1:])[:500])
-        if alt_text and alt_text != caption:
-            body_parts.append(f"[alt: {alt_text[:200]}]")
-        body = " ".join(body_parts).strip()
-
-        keywords = list(hashtags[:10])
+        title, body = split_title_body(c["text_for_title"], fallback=c["url"])
+        keywords = list(c["trusted_tags"][:10])
         for vt in verified_tags[:3]:
             if vt not in keywords:
                 keywords.append(vt)
 
-        engagement_density = likes + comments * 5 + views * 0.01 + len(verified_tags) * 50
+        engagement_density = c["engagement"] + len(verified_tags) * 50
         audio_url = item.get("audioUrl", "") or ""
 
         return self._make_signal(
-            source_id=url.rstrip("/").split("/")[-1],
-            url=url,
-            title=title_line,
-            body=body[:500],
-            hashtags=hashtags[:20],
+            source_id=c["url"].split("?")[0].rstrip("/").split("/")[-1],
+            url=c["url"],
+            title=title,
+            body=body,
+            hashtags=c["trusted_tags"][:20],
             keywords=keywords[:12],
-            score=likes,
-            views=views,
-            comments=comments,
-            published_at=published_at,
+            score=c["likes"],
+            views=c["views"],
+            comments=c["comments"],
+            published_at=c["published_at"],
             niche=niche,
             provenance=provenance,
+            quality=c["quality"],
             raw_data={
                 "source_type": "instagram_apify",
                 "cache_age_hours": cache_age_hours,
                 "content_type": item.get("type", "Unknown") or "Unknown",
-                "likes": likes,
-                "views": views,
-                "comments": comments,
-                "hashtag_count": len(hashtags),
+                "likes": c["likes"],
+                "views": c["views"],
+                "comments": c["comments"],
+                "n_hashtags": c["n_hashtags"],
+                "hashtags_stuffed": c["stuffed"],
                 "engagement_density": engagement_density,
                 "owner": item.get("ownerUsername", "") or "",
                 "owner_id": item.get("ownerId", "") or "",

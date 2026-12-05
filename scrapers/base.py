@@ -51,6 +51,9 @@ class RawSignal:
     # earlier fetch re-served within its refresh window). Scrapers must never
     # emit generated placeholder signals.
     provenance: str = "live"
+    # Content-quality multiplier in [0, 1] (1.0 = no concerns). Lowered by
+    # noise checks such as hashtag stuffing; scales this signal's engagement.
+    quality: float = 1.0
 
     @property
     def full_text(self) -> str:
@@ -66,7 +69,7 @@ class RawSignal:
         """
         import math
         raw = self.score + (self.comments * 3) + self.shares + (self.views * 0.001)
-        return math.log1p(raw)
+        return math.log1p(raw) * self.quality
 
     def to_dict(self) -> dict:
         return {
@@ -86,6 +89,7 @@ class RawSignal:
             "niche": self.niche,
             "platform_trust": self.platform_trust,
             "provenance": self.provenance,
+            "quality": round(self.quality, 3),
         }
 
 

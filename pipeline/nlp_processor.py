@@ -364,6 +364,16 @@ class NLPProcessor:
             centroid = group_embeddings.mean(axis=0)
             centroid = centroid / (np.linalg.norm(centroid) + 1e-10)
 
+            # Per-post relevance: how close each Instagram post sits to its
+            # cluster's centre. The ranker only lets posts above a threshold
+            # confirm the trend, so an off-topic post that ended up in a loose
+            # cluster can't vouch for it.
+            for pos, sig in enumerate(group_signals):
+                if sig.platform == "instagram_reels":
+                    sig.raw_data["relevance"] = round(
+                        float(np.dot(group_embeddings[pos], centroid)), 4
+                    )
+
             # TF-IDF keywords
             keywords = self._extract_keywords(group_texts)
 

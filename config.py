@@ -282,6 +282,12 @@ INSTAGRAM_REFRESH_HOURS      = 48   # Min hours between Apify runs per niche
 # real post ages in the "dropped: stale" log line.
 INSTAGRAM_MAX_POST_AGE_HOURS = 72
 
+# Caption/hashtag noise filters (all uncalibrated — tune on real Apify output).
+INSTAGRAM_MAX_TRUSTED_HASHTAGS    = 8     # More tags than this = stuffing; its hashtags are ignored
+INSTAGRAM_MIN_POST_QUALITY        = 0.25  # Posts scoring below this are dropped at scrape time
+INSTAGRAM_MIN_CONFIRMING_ACCOUNTS = 3     # Distinct accounts needed before Instagram confirms a trend
+INSTAGRAM_MIN_RELEVANCE           = 0.35  # Min similarity of a post to its cluster to count as confirming
+
 # Per-platform override of the aggregator's global 24h signal age limit.
 PLATFORM_MAX_AGE_HOURS = {
     "instagram_reels": INSTAGRAM_MAX_POST_AGE_HOURS,
