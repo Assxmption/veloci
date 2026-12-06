@@ -516,6 +516,24 @@ class YoutubeTests(unittest.TestCase):
         from scrapers.youtube_scraper import YoutubeScraper
         self.assertIsNone(YoutubeScraper()._item_to_signal({"id": "v", "snippet": {"title": "x"}}, "tech_ai", "US"))
 
+    def test_trending_chart_uses_the_niches_own_categories(self):
+        from scrapers.youtube_scraper import YoutubeScraper
+        asked = []
+
+        class Videos:
+            def list(self, **kw):
+                asked.append(kw.get("videoCategoryId"))
+                return SimpleNamespace(execute=lambda: {"items": []})
+
+        class Search:
+            def list(self, **kw):
+                return SimpleNamespace(execute=lambda: {"items": []})
+        s = YoutubeScraper()
+        s._client = SimpleNamespace(videos=lambda: Videos(), search=lambda: Search())
+        s._scrape_sync("some_new_niche", {"youtube_categories": ["25"], "youtube_region_codes": ["IN"],
+                                          "youtube_search_terms": []})
+        self.assertEqual(set(asked), {"25"})
+
     def test_missing_key_is_a_visible_error(self):
         from scrapers import youtube_scraper as ys
         old, ys.YOUTUBE_API_KEY = ys.YOUTUBE_API_KEY, ""

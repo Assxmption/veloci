@@ -298,7 +298,9 @@ TREND_TIERS = {
 }
 
 # ─── NLP SETTINGS ─────────────────────────────────────────────────────────────
-EMBEDDING_MODEL      = "all-MiniLM-L6-v2"  # Lightweight, 384-dim, fast
+# Default is English-only. For Hindi / regional-language niches set
+# EMBEDDING_MODEL=paraphrase-multilingual-MiniLM-L12-v2 in .env (~470MB download).
+EMBEDDING_MODEL      = os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2")  # Lightweight, 384-dim, fast
 CLUSTERING_EPS       = 0.28   # DBSCAN cosine distance — lower = tighter clusters
 CLUSTERING_MIN_SAMPLES = 2
 MIN_CROSS_SOURCE_MENTIONS = 3  # Ignore topics with fewer cross-source hits

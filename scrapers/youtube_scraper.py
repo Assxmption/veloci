@@ -91,7 +91,10 @@ class YoutubeScraper(BaseScraper):
     def _scrape_sync(self, niche: str, niche_config: dict) -> List[RawSignal]:
         yt = self._get_client()
         signals: List[RawSignal] = []
-        categories = CATEGORY_MAP.get(niche, ["24", "25"])
+        # The niche's own YouTube categories win; the built-in map is only a
+        # fallback. (A niche without an entry used to get Entertainment and fill
+        # the batch with unrelated viral clips.)
+        categories = niche_config.get("youtube_categories") or CATEGORY_MAP.get(niche, ["25"])
         regions = niche_config.get("youtube_region_codes", ["US", "IN"])[:3]
         search_terms = niche_config.get("youtube_search_terms", [])[:3]
         attempts = failures = 0
