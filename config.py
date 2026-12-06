@@ -328,6 +328,14 @@ GLOBAL_RSS_FEEDS = [
 # Apify's free credits cover ~50 actor runs/month. 3 niches refreshed every 48h
 # = ~45 runs/month, which fits. Lower this only if you have paid Apify credits.
 INSTAGRAM_REFRESH_HOURS      = 48   # Min hours between Apify runs per niche
+# Apify's Instagram scraper bills PER RESULT, not per run, so spend is tracked in
+# dollars. Check the current price on the actor's page in the Apify console and
+# adjust APIFY_PRICE_PER_RESULT_USD if it differs. Free plan credit is $5/month.
+APIFY_MONTHLY_BUDGET_USD       = float(os.getenv("APIFY_MONTHLY_BUDGET_USD", "5.0"))
+APIFY_PRICE_PER_RESULT_USD     = float(os.getenv("APIFY_PRICE_PER_RESULT_USD", "0.0023"))
+# After a run that failed or returned nothing (billed or not), wait this long
+# before trying again instead of burning credit every 30-minute cycle.
+INSTAGRAM_FAILURE_COOLDOWN_HOURS = 6
 # Hashtag pages surface a mix of recent and older popular posts, so Instagram
 # gets a wider freshness window than the global 24h. Tighten once you've seen
 # real post ages in the "dropped: stale" log line.

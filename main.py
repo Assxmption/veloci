@@ -384,6 +384,8 @@ async def main():
     parser.add_argument("--show", action="store_true",
                         help="Run one live cycle for --niche and show the trending "
                              "reels/posts behind each trend (saved to output/)")
+    parser.add_argument("--instagram-check", action="store_true",
+                        help="Check the Apify token/usage; with --niche also do one tiny real run (~$0.01)")
     parser.add_argument("--status", action="store_true",
                         help="Show per-scraper health status table")
     args = parser.parse_args()
@@ -397,6 +399,14 @@ async def main():
         for scraper, status in health.items():
             icon = "✓" if status == "OK" else "✗"
             print(f"  {icon} {scraper:20s} {status}")
+        await db.close()
+        return
+
+    if args.instagram_check:
+        scraper = aggregator.scrapers["instagram"]
+        cfg = NICHES.get(args.niche) if args.niche else None
+        for line in await scraper.diagnose(args.niche, cfg):
+            print(line)
         await db.close()
         return
 

@@ -43,20 +43,38 @@ def good_item(code="DK5d7dWpM2t", hours_ago=5, **extra):
 class FakeApify:
     """Records calls and plays the Apify run/poll/dataset protocol."""
 
-    def __init__(self, items, start_status=201):
+    def __init__(self, items, start_status=201, run_status="SUCCEEDED", usage=None, message=""):
         self.items = items
         self.start_status = start_status
-        self.starts = []  # payloads of POSTed runs
+        self.run_status = run_status
+        self.usage = usage
+        self.message = message
+        self.starts = []   # payloads of POSTed runs
+        self.requests = []  # (method, path, query params, Authorization header)
+        self.aborted = False
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        self.requests.append((request.method, path, dict(request.url.params),
+                              request.headers.get("authorization")))
         if request.method == "POST" and path.endswith("/runs"):
             self.starts.append(json.loads(request.content))
             if self.start_status not in (200, 201):
                 return httpx.Response(self.start_status, text="boom")
             return httpx.Response(201, json={"data": {"id": "run1", "defaultDatasetId": "ds1"}})
+        if request.method == "POST" and path.endswith("/abort"):
+            self.aborted = True
+            return httpx.Response(200, json={"data": {}})
+        if path.endswith("/users/me"):
+            return httpx.Response(200, json={"data": {"username": "tester", "plan": {"id": "FREE"}}})
+        if path.endswith("/users/me/limits"):
+            return httpx.Response(200, json={"data": {"current": {"monthlyUsageUsd": 1.25},
+                                                      "limits": {"maxMonthlyUsageUsd": 5}}})
         if "/actor-runs/" in path:
-            return httpx.Response(200, json={"data": {"status": "SUCCEEDED"}})
+            data = {"status": self.run_status, "statusMessage": self.message}
+            if self.usage is not None:
+                data["usageTotalUsd"] = self.usage
+            return httpx.Response(200, json={"data": data})
         if "/datasets/" in path:
             return httpx.Response(200, json=self.items)
         if "/acts/" in path:
@@ -69,8 +87,9 @@ class InstagramScraperTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
 
-    def make(self, items=None, token=TOKEN, start_status=201, **kw):
-        fake = FakeApify(items or [], start_status)
+    def make(self, items=None, token=TOKEN, start_status=201, run_status="SUCCEEDED",
+             usage=None, message="", **kw):
+        fake = FakeApify(items or [], start_status, run_status, usage, message)
         scraper = ig.InstagramScraper(
             token=token,
             budget_file=os.path.join(self.tmp.name, "budget.json"),
@@ -255,6 +274,108 @@ class InstagramScraperTests(unittest.TestCase):
         self.run_scrape(scraper)
         with open(scraper._budget_file) as f:
             self.assertEqual(json.load(f)["runs"], 1)
+
+    # ── cost control, failure handling, diagnostics ──────────────────────────
+
+    def test_token_travels_in_a_header_never_in_the_url(self):
+        scraper, fake = self.make([good_item()])
+        self.run_scrape(scraper)
+        self.assertTrue(all("token" not in params for _, _, params, _ in fake.requests))
+        real = ig.InstagramScraper(token=TOKEN, budget_file=os.path.join(self.tmp.name, "b.json"),
+                                   cache_file=os.path.join(self.tmp.name, "c.json"))
+        client = asyncio.run(real._get_client())
+        self.assertEqual(client.headers["authorization"], f"Bearer {TOKEN}")
+        asyncio.run(client.aclose())
+
+    def test_run_is_capped_in_results_and_time(self):
+        scraper, fake = self.make([good_item()])
+        self.run_scrape(scraper)
+        start = [r for r in fake.requests if r[0] == "POST" and r[1].endswith("/runs")][0]
+        self.assertEqual(start[2]["maxItems"], str(ig.APIFY_MAX_HASHTAGS_PER_RUN * ig.APIFY_RESULTS_PER_RUN))
+        self.assertEqual(start[2]["timeout"], str(ig.APIFY_RUN_TIMEOUT_SECONDS))
+
+    def test_apifys_own_cost_replaces_the_estimate(self):
+        scraper, _ = self.make([good_item()], usage=0.04)
+        self.run_scrape(scraper)
+        self.assertAlmostEqual(scraper._budget["spent_usd"], 0.04, places=4)
+
+    def test_spend_is_estimated_when_apify_gives_no_cost(self):
+        scraper, _ = self.make([good_item()])
+        self.run_scrape(scraper)
+        self.assertGreater(scraper._budget["spent_usd"], 0)
+
+    def test_dollar_budget_stops_runs_before_credit_is_gone(self):
+        scraper, fake = self.make([good_item()])
+        scraper._budget["spent_usd"] = scraper._monthly_budget_usd - 0.01
+        self.assertEqual(self.run_scrape(scraper), [])
+        self.assertEqual(fake.starts, [])
+        self.assertIn("spend budget", scraper.last_error)
+
+    def test_empty_run_triggers_a_cooldown_instead_of_rerunning_every_cycle(self):
+        scraper, fake = self.make([])
+        asyncio.run(scraper.safe_scrape(NICHE, NICHE_CFG))
+        self.assertEqual(len(fake.starts), 1)
+        asyncio.run(scraper.safe_scrape(NICHE, NICHE_CFG))
+        self.assertEqual(len(fake.starts), 1, "must not start a second run during the cooldown")
+        self.assertIn("cooling down", scraper.last_error)
+
+    def test_cooldown_ends_and_success_clears_it(self):
+        scraper, fake = self.make([good_item()])
+        scraper._record_failure()
+        scraper._budget["cooldown_until"] = iso(-0)  # now -> already over
+        self.assertEqual(len(self.run_scrape(scraper)), 1)
+        self.assertIsNone(scraper._budget["cooldown_until"])
+
+    def test_no_credit_response_is_explained_and_backs_off_for_a_day(self):
+        scraper, fake = self.make([good_item()], start_status=402)
+        asyncio.run(scraper.safe_scrape(NICHE, NICHE_CFG))
+        self.assertIn("no credit", scraper.last_error)
+        until = datetime.fromisoformat(scraper._budget["cooldown_until"])
+        self.assertGreater(until - datetime.now(timezone.utc), timedelta(hours=23))
+
+    def test_rejected_token_is_explained(self):
+        scraper, _ = self.make([good_item()], start_status=401)
+        asyncio.run(scraper.safe_scrape(NICHE, NICHE_CFG))
+        self.assertIn("rejected the token", scraper.last_error)
+
+    def test_a_run_that_never_finishes_is_aborted_and_its_partial_items_used(self):
+        scraper, fake = self.make([good_item()], run_status="RUNNING")
+        signals = self.run_scrape(scraper)
+        self.assertTrue(fake.aborted, "a stuck run must be aborted so it stops billing")
+        self.assertEqual(len(signals), 1)
+
+    def test_failed_run_reports_apifys_message_and_still_uses_partial_items(self):
+        scraper, _ = self.make([good_item()], run_status="FAILED", message="Instagram blocked the request")
+        asyncio.run(scraper.safe_scrape(NICHE, NICHE_CFG))
+        self.assertEqual(len(self.run_scrape(scraper)), 1)  # partial results kept (served from cache)
+
+    def test_failed_run_with_no_items_says_why(self):
+        scraper, _ = self.make([], run_status="FAILED", message="Instagram blocked the request")
+        asyncio.run(scraper.safe_scrape(NICHE, NICHE_CFG))
+        self.assertIn("FAILED", scraper.last_error)
+        self.assertIn("blocked", scraper.last_error)
+
+    def test_cached_batch_with_nothing_usable_is_refreshed_not_waited_out(self):
+        scraper, fake = self.make([good_item("AAAAAAAA1", hours_ago=2)])
+        old = [good_item("OLDOLD001", hours_ago=500)]
+        scraper._write_cache(NICHE, [scraper._trim_item(i) for i in old], 0)
+        signals = self.run_scrape(scraper)
+        self.assertEqual(len(fake.starts), 1, "should have fetched live instead of serving a dead cache")
+        self.assertEqual([s.provenance for s in signals], ["live"])
+
+    def test_diagnose_reports_token_usage_and_a_tiny_run(self):
+        scraper, fake = self.make([good_item()], usage=0.01)
+        lines = asyncio.run(scraper.diagnose(NICHE, NICHE_CFG))
+        text = "\n".join(lines)
+        for needle in ("token accepted", "$1.25 of $5", "tiny run", "1 items", "mapper: 1 usable"):
+            self.assertIn(needle, text)
+        self.assertEqual(fake.starts[0]["resultsLimit"], 5)
+        start = [r for r in fake.requests if r[0] == "POST" and r[1].endswith("/runs")][0]
+        self.assertEqual(start[2]["maxItems"], "5")
+
+    def test_diagnose_without_token_says_what_to_do(self):
+        scraper, _ = self.make([], token="")
+        self.assertIn("APIFY_TOKEN", asyncio.run(scraper.diagnose())[0])
 
     def test_cache_does_not_store_commenter_data(self):
         item = good_item(latestComments=[{"ownerUsername": "private_person", "text": "hi"}])

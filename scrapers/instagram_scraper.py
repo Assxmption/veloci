@@ -45,7 +45,10 @@ import httpx
 from loguru import logger
 
 from config import (
+    APIFY_MONTHLY_BUDGET_USD,
+    APIFY_PRICE_PER_RESULT_USD,
     APIFY_TOKEN,
+    INSTAGRAM_FAILURE_COOLDOWN_HOURS,
     INSTAGRAM_MAX_POST_AGE_HOURS,
     INSTAGRAM_MAX_TRUSTED_HASHTAGS,
     INSTAGRAM_MIN_POST_QUALITY,
@@ -67,12 +70,17 @@ from scrapers.post_quality import (
 HASHTAG_ACTOR = "apify~instagram-scraper"
 APIFY_BASE = "https://api.apify.com/v2"
 
-# Free plan: ~$5/month platform credits. A run costs roughly $0.05-0.10.
+# Free plan: ~$5/month platform credits. The actor bills per RESULT, so the real
+# limit is the dollar budget (config.APIFY_MONTHLY_BUDGET_USD); this run cap is a
+# secondary safety net.
 APIFY_MAX_RUNS_PER_MONTH = 50
 APIFY_RESULTS_PER_RUN = 20       # Per hashtag; keep low to save credits
 APIFY_MAX_HASHTAGS_PER_RUN = 6
 APIFY_POLL_INTERVAL_SECONDS = 10
-APIFY_POLL_ATTEMPTS = 18         # 180s max wait
+APIFY_POLL_ATTEMPTS = 30         # 300s max wait, then the run is aborted
+APIFY_RUN_TIMEOUT_SECONDS = 300  # Apify-side hard stop for a run
+# A rejected-for-credit start (HTTP 402/403) won't fix itself within hours.
+APIFY_NO_CREDIT_COOLDOWN_HOURS = 24
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APIFY_BUDGET_FILE = os.path.join(_ROOT, ".apify_budget.json")
@@ -149,6 +157,9 @@ class InstagramScraper(BaseScraper):
         refresh_hours: Optional[float] = None,
         max_post_age_hours: Optional[float] = None,
         poll_interval: float = APIFY_POLL_INTERVAL_SECONDS,
+        monthly_budget_usd: Optional[float] = None,
+        price_per_result_usd: Optional[float] = None,
+        failure_cooldown_hours: Optional[float] = None,
     ):
         super().__init__(
             name="instagram_reels",
@@ -165,8 +176,21 @@ class InstagramScraper(BaseScraper):
             if max_post_age_hours is None else max_post_age_hours
         )
         self._poll_interval = poll_interval
+        self._monthly_budget_usd = (
+            APIFY_MONTHLY_BUDGET_USD if monthly_budget_usd is None else monthly_budget_usd
+        )
+        self._price_per_result = (
+            APIFY_PRICE_PER_RESULT_USD if price_per_result_usd is None else price_per_result_usd
+        )
+        self._failure_cooldown_hours = (
+            INSTAGRAM_FAILURE_COOLDOWN_HOURS
+            if failure_cooldown_hours is None else failure_cooldown_hours
+        )
         self._client: Optional[httpx.AsyncClient] = None
         self._budget = self._load_budget()
+        self._fetch_error: Optional[str] = None   # why the last live fetch gave nothing
+        self._last_run_usage: Optional[float] = None  # Apify's own cost for the last run
+        self._last_run_message: str = ""
 
     # ─── SMALL HELPERS ────────────────────────────────────────────────────────
 
@@ -180,6 +204,8 @@ class InstagramScraper(BaseScraper):
                 headers={
                     "User-Agent": "VELOCI/2.0 TrendEngine",
                     "Accept": "application/json",
+                    # Header, not ?token=: URLs end up in logs and error messages.
+                    "Authorization": f"Bearer {self._token}",
                 },
             )
         return self._client
@@ -209,7 +235,12 @@ class InstagramScraper(BaseScraper):
                 return data
         except (OSError, json.JSONDecodeError):
             pass
-        return {"month": month, "runs": 0, "last_run": None}
+        return self._fresh_budget(month)
+
+    @staticmethod
+    def _fresh_budget(month: str) -> dict:
+        return {"month": month, "runs": 0, "last_run": None, "spent_usd": 0.0,
+                "failures": 0, "cooldown_until": None}
 
     def _save_budget(self) -> None:
         try:
@@ -217,23 +248,74 @@ class InstagramScraper(BaseScraper):
         except Exception as e:
             logger.warning(f"[Instagram] Could not save Apify budget file: {e}")
 
+    def _run_cost_estimate(self, n_results: Optional[int] = None) -> float:
+        n = n_results if n_results is not None else APIFY_MAX_HASHTAGS_PER_RUN * APIFY_RESULTS_PER_RUN
+        return n * self._price_per_result
+
     def _budget_check(self) -> Tuple[bool, str]:
-        """Return (can_run, reason). Resets the counter when the month rolls."""
+        """
+        Return (can_run, reason). Resets the counters when the month rolls and
+        refuses while cooling down after a failure or when the dollar budget
+        (spend so far + the cost of one more full run) would be exceeded.
+        """
         month = datetime.now(timezone.utc).strftime("%Y-%m")
         if self._budget.get("month") != month:
-            self._budget = {"month": month, "runs": 0, "last_run": None}
+            self._budget = self._fresh_budget(month)
         used = int(self._budget.get("runs", 0))
         if used >= APIFY_MAX_RUNS_PER_MONTH:
             return False, (
                 f"Apify monthly budget exhausted ({used}/{APIFY_MAX_RUNS_PER_MONTH} runs)"
             )
-        return True, f"{used}/{APIFY_MAX_RUNS_PER_MONTH} runs used this month"
+        spent = float(self._budget.get("spent_usd", 0.0))
+        nxt = self._run_cost_estimate()
+        if spent + nxt > self._monthly_budget_usd:
+            return False, (
+                f"Apify spend budget reached (${spent:.2f} of ${self._monthly_budget_usd:.2f} "
+                f"this month, next run ≈ ${nxt:.2f})"
+            )
+        until = self._budget.get("cooldown_until")
+        if until:
+            try:
+                until_dt = datetime.fromisoformat(until)
+                if datetime.now(timezone.utc) < until_dt:
+                    hrs = (until_dt - datetime.now(timezone.utc)).total_seconds() / 3600
+                    return False, f"cooling down {hrs:.1f}h after a failed Apify run"
+            except ValueError:
+                pass
+        return True, f"{used} runs, ${spent:.2f} of ${self._monthly_budget_usd:.2f} used this month"
 
-    def _record_apify_run(self) -> None:
+    def _record_apify_run(self, est_usd: float = 0.0) -> None:
         """Count a run as soon as it starts: Apify bills it even if it fails."""
         self._budget["runs"] = int(self._budget.get("runs", 0)) + 1
+        self._budget["spent_usd"] = round(float(self._budget.get("spent_usd", 0.0)) + est_usd, 4)
         self._budget["last_run"] = datetime.now(timezone.utc).isoformat()
+        self._budget["last_run_est_usd"] = est_usd
         self._save_budget()
+
+    def _settle_run_cost(self, actual_usd: Optional[float]) -> None:
+        """Replace the start-time estimate with Apify's own number when it gave one."""
+        if actual_usd is None:
+            return
+        est = float(self._budget.get("last_run_est_usd", 0.0))
+        self._budget["spent_usd"] = round(
+            max(0.0, float(self._budget.get("spent_usd", 0.0)) - est + actual_usd), 4
+        )
+        self._budget["last_run_est_usd"] = actual_usd
+        self._save_budget()
+
+    def _record_failure(self, cooldown_hours: Optional[float] = None) -> None:
+        hrs = self._failure_cooldown_hours if cooldown_hours is None else cooldown_hours
+        self._budget["failures"] = int(self._budget.get("failures", 0)) + 1
+        self._budget["cooldown_until"] = (
+            datetime.now(timezone.utc) + timedelta(hours=hrs)
+        ).isoformat()
+        self._save_budget()
+
+    def _record_success(self) -> None:
+        if self._budget.get("failures") or self._budget.get("cooldown_until"):
+            self._budget["failures"] = 0
+            self._budget["cooldown_until"] = None
+            self._save_budget()
 
     # ─── ON-DISK CACHE OF REAL APIFY ITEMS ────────────────────────────────────
 
@@ -328,28 +410,44 @@ class InstagramScraper(BaseScraper):
             self.last_error = "APIFY_TOKEN is not set"
             return []
 
+        # 1. Re-serve a recent real run — but only while it still yields posts.
         cached = self._fresh_cached_items(niche)
         if cached:
             items, age_h = cached
-            provenance, cache_age = "live_cached", round(age_h, 1)
-            logger.info(
-                f"[Instagram] {niche}: re-using live Apify run from {age_h:.1f}h ago "
-                f"(refresh every {self._refresh_hours}h)"
+            signals, stats = self._items_to_signals(items, niche, "live_cached", round(age_h, 1))
+            if signals:
+                logger.info(
+                    f"[Instagram] {niche}: re-using live Apify run from {age_h:.1f}h ago "
+                    f"(refresh every {self._refresh_hours}h)"
+                )
+                logger.info(
+                    f"[Instagram] {niche}: {len(signals)} live signals from {len(items)} items "
+                    f"(dropped: {stats})"
+                )
+                return signals
+            # Everything in the cached batch has aged out or been filtered. Holding
+            # on to it for the rest of the refresh window would leave Instagram
+            # empty while budget remains, so drop it and fetch again.
+            logger.warning(
+                f"[Instagram] {niche}: cached run has no usable posts left "
+                f"(dropped: {stats}) — fetching fresh data"
             )
-        else:
-            can_run, reason = self._budget_check()
-            if not can_run:
-                logger.error(f"[Instagram] {niche}: 0 signals — {reason}")
-                self.last_error = reason
-                return []
-            items = await self._fetch_live(niche, niche_config)
-            provenance, cache_age = "live", 0.0
-            if not items:
-                logger.error(f"[Instagram] {niche}: Apify returned no usable items — 0 signals")
-                self.last_error = "Apify run failed or returned no usable items"
-                return []
+            self._invalidate_cache(niche)
 
-        signals, stats = self._items_to_signals(items, niche, provenance, cache_age)
+        # 2. Fresh run, if the budget / cooldown allow it.
+        can_run, reason = self._budget_check()
+        if not can_run:
+            logger.error(f"[Instagram] {niche}: 0 signals — {reason}")
+            self.last_error = reason
+            return []
+        items = await self._fetch_live(niche, niche_config)
+        if not items:
+            msg = self._fetch_error or "Apify run failed or returned no usable items"
+            logger.error(f"[Instagram] {niche}: 0 signals — {msg}")
+            self.last_error = msg
+            return []
+
+        signals, stats = self._items_to_signals(items, niche, "live", 0.0)
         logger.info(
             f"[Instagram] {niche}: {len(signals)} live signals from {len(items)} items "
             f"(dropped: {stats})"
@@ -363,91 +461,164 @@ class InstagramScraper(BaseScraper):
 
     # ─── APIFY RUN ────────────────────────────────────────────────────────────
 
-    async def _fetch_live(self, niche: str, niche_config: dict) -> List[dict]:
-        """Run the Apify actor for one rotating hashtag batch. [] on any failure."""
-        client = await self._get_client()
+    def _invalidate_cache(self, niche: str) -> None:
+        """Forget a niche's cached items but keep its hashtag rotation offset."""
+        data = self._read_cache_file()
+        entry = data.get("niches", {}).get(niche)
+        if entry is None:
+            return
+        entry["items"] = []
+        try:
+            self._atomic_write_json(self._cache_file, data)
+        except Exception as e:
+            logger.warning(f"[Instagram] Could not update cache: {e}")
+
+    def _pick_batch(self, niche: str, niche_config: dict) -> Tuple[List[str], int]:
         all_tags = self._get_niche_hashtags(niche, niche_config)
         if not all_tags:
-            logger.error(f"[Instagram] {niche}: no hashtags configured")
-            return []
-
+            return [], 0
         offset = int(self._cache_entry(niche).get("next_offset", 0)) % len(all_tags)
         size = min(APIFY_MAX_HASHTAGS_PER_RUN, len(all_tags))
         batch = [all_tags[(offset + i) % len(all_tags)] for i in range(size)]
-        next_offset = (offset + size) % len(all_tags)
+        return batch, (offset + size) % len(all_tags)
 
-        payload = {
+    @staticmethod
+    def _payload(batch: List[str], results_limit: int = APIFY_RESULTS_PER_RUN) -> dict:
+        return {
             "directUrls": [f"https://www.instagram.com/explore/tags/{t}/" for t in batch],
             "resultsType": "posts",
-            "resultsLimit": APIFY_RESULTS_PER_RUN,
+            "resultsLimit": results_limit,
             "searchType": "hashtag",
-            "searchLimit": APIFY_RESULTS_PER_RUN,
+            "searchLimit": results_limit,
         }
-        logger.info(f"[Instagram] {niche}: Apify run for #{', #'.join(batch)}")
 
+    async def _start_run(self, client: httpx.AsyncClient, batch: List[str], max_items: int,
+                         results_limit: int = APIFY_RESULTS_PER_RUN):
+        """POST the run. Returns (run_id, dataset_id) or sets self._fetch_error and returns None."""
         try:
             r = await client.post(
                 f"{APIFY_BASE}/acts/{HASHTAG_ACTOR}/runs",
-                params={"token": self._token},
-                json=payload,
+                # maxItems: Apify never charges for more than this many results.
+                # timeout: Apify-side hard stop, so a stuck run can't bill forever.
+                params={"maxItems": max_items, "timeout": APIFY_RUN_TIMEOUT_SECONDS},
+                json=self._payload(batch, results_limit),
             )
         except Exception as e:
-            logger.error(f"[Instagram] {niche}: could not start Apify run: {e}")
-            return []
+            self._fetch_error = f"could not reach Apify: {e}"
+            return None
 
-        if r.status_code not in (200, 201):
-            logger.error(
-                f"[Instagram] {niche}: Apify run failed to start "
-                f"(HTTP {r.status_code}): {r.text[:200]}"
+        if r.status_code in (200, 201):
+            run = r.json().get("data", {})
+            run_id, dataset_id = run.get("id"), run.get("defaultDatasetId")
+            if run_id and dataset_id:
+                return run_id, dataset_id
+            self._fetch_error = "Apify response lacked run/dataset id"
+            return None
+
+        body = r.text[:200]
+        if r.status_code == 401:
+            self._fetch_error = "Apify rejected the token (HTTP 401) — check APIFY_TOKEN"
+        elif r.status_code in (402, 403):
+            self._fetch_error = (
+                f"Apify refused the run (HTTP {r.status_code}): no credit left or usage "
+                f"limit reached — {body}"
             )
+            self._record_failure(APIFY_NO_CREDIT_COOLDOWN_HOURS)
+        elif r.status_code == 404:
+            self._fetch_error = f"Apify actor '{HASHTAG_ACTOR}' not found (HTTP 404): {body}"
+        elif r.status_code == 429:
+            self._fetch_error = "Apify rate limit (HTTP 429)"
+            self._record_failure(1)
+        else:
+            self._fetch_error = f"Apify run failed to start (HTTP {r.status_code}): {body}"
+        return None
+
+    async def _fetch_live(self, niche: str, niche_config: dict) -> List[dict]:
+        """Run the Apify actor for one rotating hashtag batch. [] on any failure."""
+        self._fetch_error = None
+        client = await self._get_client()
+        batch, next_offset = self._pick_batch(niche, niche_config)
+        if not batch:
+            self._fetch_error = "no hashtags configured"
             return []
 
-        run = r.json().get("data", {})
-        run_id, dataset_id = run.get("id"), run.get("defaultDatasetId")
-        if not run_id or not dataset_id:
-            logger.error(f"[Instagram] {niche}: Apify response lacked run/dataset id")
+        max_items = len(batch) * APIFY_RESULTS_PER_RUN
+        logger.info(
+            f"[Instagram] {niche}: Apify run for #{', #'.join(batch)} "
+            f"(≤{max_items} results ≈ ${self._run_cost_estimate(max_items):.2f})"
+        )
+        started = await self._start_run(client, batch, max_items)
+        if not started:
+            logger.error(f"[Instagram] {niche}: {self._fetch_error}")
             return []
-        self._record_apify_run()
+        run_id, dataset_id = started
+        self._record_apify_run(self._run_cost_estimate(max_items))
 
         raw_items = await self._poll_apify_results(client, run_id, dataset_id)
+        self._settle_run_cost(self._last_run_usage)
         items = [self._trim_item(i) for i in raw_items if isinstance(i, dict)]
         if items:
+            self._record_success()
             self._write_cache(niche, items, next_offset)
+        else:
+            self._fetch_error = self._fetch_error or (
+                f"Apify run {run_id} returned no items"
+                + (f" ({self._last_run_message})" if self._last_run_message else "")
+            )
+            self._record_failure()  # billed or not, don't re-run next cycle
         return items
 
     async def _poll_apify_results(
         self, client: httpx.AsyncClient, run_id: str, dataset_id: str
     ) -> List[dict]:
-        """Poll until the run finishes, then fetch its dataset."""
-        finished = False
-        for attempt in range(APIFY_POLL_ATTEMPTS):
+        """
+        Wait for the run to end, then read its dataset. A run that is still going
+        after the wait is aborted (so it stops billing) and whatever it had
+        produced is used. Failed / timed-out runs are read too: they often have
+        partial results. Records Apify's own cost and status message.
+        """
+        self._last_run_usage, self._last_run_message = None, ""
+        status = ""
+        for _ in range(APIFY_POLL_ATTEMPTS):
             await asyncio.sleep(self._poll_interval)
             try:
-                status_r = await client.get(
-                    f"{APIFY_BASE}/actor-runs/{run_id}", params={"token": self._token}
-                )
+                status_r = await client.get(f"{APIFY_BASE}/actor-runs/{run_id}")
             except Exception as e:
                 logger.debug(f"[Instagram] Poll error: {e}")
                 continue
             if status_r.status_code != 200:
                 continue
-            status = status_r.json().get("data", {}).get("status", "")
-            if status == "SUCCEEDED":
-                finished = True
+            data = status_r.json().get("data", {})
+            status = data.get("status", "")
+            if status in ("SUCCEEDED", "FAILED", "ABORTED", "TIMED-OUT"):
+                usage = data.get("usageTotalUsd")
+                self._last_run_usage = float(usage) if isinstance(usage, (int, float)) else None
+                self._last_run_message = str(data.get("statusMessage") or "")[:200]
                 break
-            if status in ("FAILED", "ABORTED", "TIMED-OUT"):
-                logger.error(f"[Instagram] Apify run {run_id} ended as {status}")
-                return []
-        if not finished:
+        else:
             logger.warning(
-                f"[Instagram] Apify run {run_id} not finished after "
-                f"{APIFY_POLL_ATTEMPTS * self._poll_interval:.0f}s — reading partial dataset"
+                f"[Instagram] Apify run {run_id} still {status or 'unknown'} after "
+                f"{APIFY_POLL_ATTEMPTS * self._poll_interval:.0f}s — aborting it, using what it produced"
+            )
+            try:
+                await client.post(f"{APIFY_BASE}/actor-runs/{run_id}/abort")
+            except Exception as e:
+                logger.debug(f"[Instagram] Abort failed: {e}")
+            status = "ABORTED"
+
+        if status != "SUCCEEDED":
+            logger.error(
+                f"[Instagram] Apify run {run_id} ended as {status}"
+                + (f": {self._last_run_message}" if self._last_run_message else "")
+            )
+            self._fetch_error = f"Apify run ended as {status}" + (
+                f": {self._last_run_message}" if self._last_run_message else ""
             )
 
         try:
             items_r = await client.get(
                 f"{APIFY_BASE}/datasets/{dataset_id}/items",
-                params={"token": self._token, "format": "json", "limit": 150},
+                params={"format": "json", "limit": 150},
             )
             if items_r.status_code == 200:
                 items = items_r.json()
@@ -456,6 +627,85 @@ class InstagramScraper(BaseScraper):
         except Exception as e:
             logger.error(f"[Instagram] Failed to fetch dataset: {e}")
         return []
+
+    # ─── DIAGNOSTICS ──────────────────────────────────────────────────────────
+
+    async def diagnose(self, niche: Optional[str] = None, niche_config: Optional[dict] = None) -> List[str]:
+        """
+        Human-readable self-check, for `python main.py --instagram-check [--niche N]`.
+        Checks the token, shows Apify's own usage numbers and — only when a niche
+        is given — does one TINY real run (1 hashtag, <=5 results, about a cent)
+        and prints what Apify returned and how the mapper treated it.
+        """
+        out: List[str] = []
+        if not self._has_token():
+            return ["✗ APIFY_TOKEN is not set (put APIFY_TOKEN=apify_api_... in .env)"]
+        out.append(f"✓ token present ({self._token[:10]}…)")
+        client = await self._get_client()
+
+        try:
+            me = await client.get(f"{APIFY_BASE}/users/me")
+            if me.status_code == 200:
+                d = me.json().get("data", {})
+                plan = d.get("plan") or {}
+                out.append(f"✓ token accepted — user {d.get('username', '?')}, plan {plan.get('id') or plan or '?'}")
+            elif me.status_code == 401:
+                return out + ["✗ Apify rejected the token (HTTP 401) — regenerate it in Apify → Settings → Integrations"]
+            else:
+                out.append(f"? /users/me returned HTTP {me.status_code}: {me.text[:150]}")
+        except Exception as e:
+            return out + [f"✗ cannot reach api.apify.com: {e}"]
+
+        try:
+            lim = await client.get(f"{APIFY_BASE}/users/me/limits")
+            if lim.status_code == 200:
+                d = lim.json().get("data", {})
+                used = (d.get("current") or {}).get("monthlyUsageUsd")
+                cap = (d.get("limits") or {}).get("maxMonthlyUsageUsd")
+                out.append(f"✓ Apify usage this month: ${used} of ${cap}" if used is not None
+                           else f"? usage fields not found in limits response (keys: {list(d)[:8]})")
+            else:
+                out.append(f"? /users/me/limits returned HTTP {lim.status_code}")
+        except Exception as e:
+            out.append(f"? could not read usage: {e}")
+
+        ok, reason = self._budget_check()
+        out.append(f"{'✓' if ok else '✗'} local budget guard: {reason}")
+
+        if not niche:
+            out.append("· add --niche <name> to also do a tiny real run (≈5 results)")
+            return out
+
+        batch, _ = self._pick_batch(niche, niche_config or {})
+        if not batch:
+            return out + [f"✗ no hashtags for niche '{niche}'"]
+        batch = batch[:1]
+        out.append(f"→ tiny run: #{batch[0]}, max 5 results")
+        self._fetch_error = None
+        started = await self._start_run(client, batch, 5, results_limit=5)
+        if not started:
+            return out + [f"✗ run did not start: {self._fetch_error}"]
+        run_id, dataset_id = started
+        self._record_apify_run(self._run_cost_estimate(5))
+        raw = await self._poll_apify_results(client, run_id, dataset_id)
+        self._settle_run_cost(self._last_run_usage)
+        out.append(
+            f"{'✓' if raw else '✗'} run {run_id}: {len(raw)} items, "
+            f"cost ${self._last_run_usage if self._last_run_usage is not None else '?'}"
+            + (f", message: {self._last_run_message}" if self._last_run_message else "")
+        )
+        if self._fetch_error:
+            out.append(f"  note: {self._fetch_error}")
+        if raw:
+            first = raw[0]
+            out.append(f"  fields on first item: {sorted(first)[:30]}")
+            out.append(f"  timestamp={first.get('timestamp')!r} type={first.get('type')!r} "
+                       f"likes={first.get('likesCount')!r} views={first.get('videoViewCount') or first.get('videoPlayCount')!r} "
+                       f"url={first.get('url')!r}")
+            signals, stats = self._items_to_signals(
+                [self._trim_item(i) for i in raw if isinstance(i, dict)], niche, "live", 0.0)
+            out.append(f"  mapper: {len(signals)} usable of {len(raw)} (dropped: {stats or 'none'})")
+        return out
 
     # ─── MAPPING + VALIDATION ─────────────────────────────────────────────────
 
