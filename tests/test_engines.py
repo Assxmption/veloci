@@ -782,5 +782,17 @@ class ReportTests(unittest.TestCase):
         self.assertIn("None — no platform returned dated posts", md)
 
 
+
+
+class TestNLPLazyModel(unittest.TestCase):
+    def test_constructing_processor_does_not_load_embedding_model(self):
+        from unittest import mock
+        from pipeline import nlp_processor
+        with mock.patch.object(nlp_processor, "SentenceTransformer",
+                               side_effect=AssertionError("model loaded eagerly")):
+            p = nlp_processor.NLPProcessor()   # must not touch the model
+        self.assertIsNone(p._embedder)
+
+
 if __name__ == "__main__":
     unittest.main()

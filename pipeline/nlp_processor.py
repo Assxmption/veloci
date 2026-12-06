@@ -189,8 +189,10 @@ class NLPProcessor:
     """
 
     def __init__(self):
-        logger.info(f"[NLP] Loading embedding model: {EMBEDDING_MODEL}")
-        self._embedder = SentenceTransformer(EMBEDDING_MODEL)
+        # The embedding model is loaded on first use (see _get_embedder) so that
+        # commands which never cluster (--health, --status, --instagram-check)
+        # don't need to download or load it.
+        self._embedder = None
         self._sentiment = SentimentIntensityAnalyzer()
         self._tfidf = TfidfVectorizer(
             max_features=5000,
@@ -199,7 +201,12 @@ class NLPProcessor:
             min_df=1,
         )
         self._spacy = None
-        logger.info("[NLP] Models loaded.")
+
+    def _get_embedder(self):
+        if self._embedder is None:
+            logger.info(f"[NLP] Loading embedding model: {EMBEDDING_MODEL}")
+            self._embedder = SentenceTransformer(EMBEDDING_MODEL)
+        return self._embedder
 
     def _get_spacy(self):
         """Lazy-load spaCy (larger model) on first use."""
@@ -245,7 +252,7 @@ class NLPProcessor:
             return []
 
         # 2. Generate embeddings
-        embeddings = self._embedder.encode(
+        embeddings = self._get_embedder().encode(
             valid_texts,
             batch_size=64,
             show_progress_bar=False,
