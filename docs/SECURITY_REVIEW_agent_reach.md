@@ -1,17 +1,25 @@
 # Review of `Panniantong/Agent-Reach` (v1.6.1, commit 8d9ecc1) and what VELOCI took from it
 
-Read-only static review (the code was cloned and read, never installed or run). All 126
-tracked files were pattern-scanned; the install, download, browser and platform-channel
-code was read line by line. Site-specific files (e.g. `xueqiu.py`, `cli.py`) were not read
-in full, so this is a solid review, not a guarantee.
+Read-only static review (the code was cloned and read, never installed or run).
+Coverage: all 126 tracked files; an AST sweep of all 53 Python files for process, deletion,
+network, permission, environment, dynamic-import and native-code calls; a scan of every text
+file for hidden/invisible characters, HTML comments and prompt-injection phrases (none found);
+the CI workflows; the shell scripts; and a line-by-line read of the install, download,
+browser, session, config and platform-channel code. Per-site parsers (e.g. `xueqiu.py`) were
+checked through the sweep, not read line by line. This is a thorough static review, not a
+guarantee; the third-party packages it installs were NOT audited.
 
 ## Clean
 - No `eval`/`exec`/`pickle`/obfuscated payloads; subprocess calls use argument lists.
 - No analytics / phone-home hosts. Network targets are the platforms, GitHub, nodejs.org,
   astral.sh, r.jina.ai and mcp.exa.ai (page reads/search), and Groq/OpenAI (transcription,
   user's own key).
-- A `browser_cookie3` stub stops tools reading the user's own browser cookies; files are
-  written privately.
+- Files are written privately (0600, atomic, no symlink following); config is parsed with
+  `yaml.safe_load`; every delete is limited to paths recorded in the tool's own ledger.
+- CI uses only official GitHub actions (version tags, not commit SHAs).
+- Correction to an earlier summary: a `browser_cookie3` stub only stops *one* tool
+  (`bili-cli`) reading browser cookies. The toolkit's own session-reuse code DOES copy a
+  site's login cookies out of a connected Chrome through the extension (see below).
 
 ## Not adopted (risk)
 | Item | Why not |
@@ -21,7 +29,9 @@ in full, so this is a solid review, not a guarantee.
 | `boss-agent-cli` from a personal GitHub zip | Pinned to a commit but no content hash, unrelated to our needs |
 | `uv` installed via a downloaded `install.sh` | Equivalent to `curl | sh` |
 | Instagram / X / Reddit via a logged-in browser | Account-ban risk (X already restricted the throwaway account) and cookie copying |
-| Jina reader (`r.jina.ai`) as default | Shares every URL read with a third party |
+| Jina reader (`r.jina.ai`) as default | Every page read is sent to a third party (the public-URL guard runs first, so internal addresses are not) |
+| Session reuse (`session_reuse.py`) | Copies site-scoped login cookies from the user's connected Chrome into its own browser |
+| Keys in `~/.agent-reach/config.yaml` | Plaintext (0600). We keep keys in `.env` / the environment instead |
 
 ## Adopted (re-written, not copied) — see `safety/` and `scrapers/youtube_transcript.py`
 - `safety/urls.py` — public-URL validation (IP literals incl. legacy spellings, localhost,
