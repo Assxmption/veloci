@@ -19,6 +19,9 @@ from typing import Dict, Iterable, List, Optional
 
 PLATFORM_LABELS = {
     "instagram_reels": "Instagram",
+    # Report-only sections: Instagram split by format, equal length each.
+    "instagram_reels:reels": "Instagram Reels",
+    "instagram_reels:posts": "Instagram Posts",
     "reddit_rising": "Reddit (rising)",
     "reddit_hot": "Reddit (hot)",
     "youtube_trending": "YouTube (trending chart)",
@@ -93,6 +96,37 @@ def _sort_key(entry: dict):
     return (entry["per_hour"] is not None, entry["per_hour"] or 0.0, entry["likes"])
 
 
+def _ig_format(entry: dict) -> Optional[str]:
+    """'reels' / 'posts' for an Instagram entry, None for any other platform."""
+    if entry["platform"] != "instagram_reels":
+        return None
+    return "reels" if entry["kind"] == "Reel/video" else "posts"
+
+
+def _pick_balanced(entries: List[dict], limit: int) -> List[dict]:
+    """
+    Top `limit` entries by pace, except Instagram reels and posts get equal
+    weight: when both formats exist, the Instagram slots are split evenly
+    (reels' view counts must not crowd posts out, or the reverse).
+    """
+    entries = sorted(entries, key=_sort_key, reverse=True)
+    picked = entries[:limit]
+    ig = [e for e in picked if _ig_format(e)]
+    reels = [e for e in entries if _ig_format(e) == "reels"]
+    posts = [e for e in entries if _ig_format(e) == "posts"]
+    if ig and reels and posts:
+        slots = len(ig)
+        n_reels = (slots + 1) // 2
+        n_posts = slots - n_reels
+        n_reels = min(n_reels, len(reels))
+        n_posts = min(slots - n_reels, len(posts))
+        n_reels = min(slots - n_posts, len(reels))
+        chosen = reels[:n_reels] + posts[:n_posts]
+        others = [e for e in picked if not _ig_format(e)]
+        picked = sorted(others + chosen, key=_sort_key, reverse=True)
+    return picked
+
+
 def build_report(
     niche: str,
     clusters: Iterable,
@@ -111,7 +145,6 @@ def build_report(
     trends = []
     for rank, c in enumerate(clusters, 1):
         posts = [post_entry(s, now) for s in c.sources if s.platform in POST_PLATFORMS]
-        posts.sort(key=_sort_key, reverse=True)
         other = sorted({PLATFORM_LABELS.get(s.platform, s.platform)
                         for s in c.sources if s.platform not in POST_PLATFORMS})
         trends.append({
@@ -125,7 +158,7 @@ def build_report(
             "signal_count": len(c.sources),
             "velocity": round(c.velocity_score, 2),
             "cross_platform": round(c.cross_platform_score, 2),
-            "posts": posts[:posts_per_trend],
+            "posts": _pick_balanced(posts, posts_per_trend),
         })
 
     top_posts: Dict[str, List[dict]] = {}
@@ -135,7 +168,13 @@ def build_report(
         entries.sort(key=_sort_key, reverse=True)
         for e in entries:
             e["in_a_trend"] = e["url"] in in_trend_urls
-        if entries:
+        if platform == "instagram_reels":
+            # Reels and posts ranked separately, same number of each.
+            for fmt in ("reels", "posts"):
+                part = [e for e in entries if _ig_format(e) == fmt]
+                if part:
+                    top_posts[f"instagram_reels:{fmt}"] = part[:top_per_platform // 2 or 1]
+        elif entries:
             top_posts[platform] = entries[:top_per_platform]
 
     engines = {}

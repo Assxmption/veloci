@@ -52,6 +52,8 @@ class FakeApify:
         self.starts = []   # payloads of POSTed runs
         self.requests = []  # (method, path, query params, Authorization header)
         self.aborted = False
+        self.by_type = None     # {"reels": [...], "posts": [...]} to serve each run differently
+        self._run_types = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -59,6 +61,7 @@ class FakeApify:
                               request.headers.get("authorization")))
         if request.method == "POST" and path.endswith("/runs"):
             self.starts.append(json.loads(request.content))
+            self._run_types.append(self.starts[-1].get("resultsType"))
             if self.start_status not in (200, 201):
                 return httpx.Response(self.start_status, text="boom")
             return httpx.Response(201, json={"data": {"id": "run1", "defaultDatasetId": "ds1"}})
@@ -76,6 +79,12 @@ class FakeApify:
                 data["usageTotalUsd"] = self.usage
             return httpx.Response(200, json={"data": data})
         if "/datasets/" in path:
+            if self.by_type is not None and self._run_types:
+                # serve this type's items to the matching run, in order
+                self._served = getattr(self, "_served", 0)
+                rtype = self._run_types[min(self._served, len(self._run_types) - 1)]
+                self._served += 1
+                return httpx.Response(200, json=self.by_type.get(rtype, []))
             return httpx.Response(200, json=self.items)
         if "/acts/" in path:
             return httpx.Response(200, json={"data": {}})
@@ -160,7 +169,7 @@ class InstagramScraperTests(unittest.TestCase):
         self.assertIsNotNone(s.published_at.tzinfo)
         age_h = (datetime.now(timezone.utc) - s.published_at).total_seconds() / 3600
         self.assertAlmostEqual(age_h, 5, delta=0.1)
-        self.assertEqual(len(fake.starts), 1)
+        self.assertEqual(len(fake.starts), len(ig.RESULT_TYPES))
 
     def test_unverifiable_items_are_dropped(self):
         items = [
@@ -255,7 +264,7 @@ class InstagramScraperTests(unittest.TestCase):
         scraper, fake = self.make([good_item()])
         first = self.run_scrape(scraper)
         second = self.run_scrape(scraper)
-        self.assertEqual(len(fake.starts), 1, "second scrape must not start a new run")
+        self.assertEqual(len(fake.starts), len(ig.RESULT_TYPES), "second scrape must not start new runs")
         self.assertEqual(first[0].provenance, "live")
         self.assertEqual(second[0].provenance, "live_cached")
         self.assertEqual(first[0].published_at, second[0].published_at)
@@ -264,8 +273,8 @@ class InstagramScraperTests(unittest.TestCase):
         scraper, fake = self.make([good_item()], refresh_hours=0)
         self.run_scrape(scraper)
         self.run_scrape(scraper)
-        self.assertEqual(len(fake.starts), 2)
-        first_urls, second_urls = fake.starts[0]["directUrls"], fake.starts[1]["directUrls"]
+        self.assertEqual(len(fake.starts), 2 * len(ig.RESULT_TYPES))
+        first_urls, second_urls = fake.starts[0]["directUrls"], fake.starts[len(ig.RESULT_TYPES)]["directUrls"]
         self.assertEqual(len(first_urls), ig.APIFY_MAX_HASHTAGS_PER_RUN)
         self.assertTrue(set(first_urls).isdisjoint(second_urls), "batches should rotate")
 
@@ -273,7 +282,7 @@ class InstagramScraperTests(unittest.TestCase):
         scraper, _ = self.make([good_item()])
         self.run_scrape(scraper)
         with open(scraper._budget_file) as f:
-            self.assertEqual(json.load(f)["runs"], 1)
+            self.assertEqual(json.load(f)["runs"], len(ig.RESULT_TYPES))
 
     # ── cost control, failure handling, diagnostics ──────────────────────────
 
@@ -291,13 +300,13 @@ class InstagramScraperTests(unittest.TestCase):
         scraper, fake = self.make([good_item()])
         self.run_scrape(scraper)
         start = [r for r in fake.requests if r[0] == "POST" and r[1].endswith("/runs")][0]
-        self.assertEqual(start[2]["maxItems"], str(ig.APIFY_MAX_HASHTAGS_PER_RUN * ig.APIFY_RESULTS_PER_RUN))
+        self.assertEqual(start[2]["maxItems"], str(ig.APIFY_MAX_HASHTAGS_PER_RUN * (ig.APIFY_RESULTS_PER_RUN // 2)))
         self.assertEqual(start[2]["timeout"], str(ig.APIFY_RUN_TIMEOUT_SECONDS))
 
     def test_apifys_own_cost_replaces_the_estimate(self):
         scraper, _ = self.make([good_item()], usage=0.04)
         self.run_scrape(scraper)
-        self.assertAlmostEqual(scraper._budget["spent_usd"], 0.04, places=4)
+        self.assertAlmostEqual(scraper._budget["spent_usd"], 0.04 * len(ig.RESULT_TYPES), places=4)
 
     def test_spend_is_estimated_when_apify_gives_no_cost(self):
         scraper, _ = self.make([good_item()])
@@ -314,9 +323,9 @@ class InstagramScraperTests(unittest.TestCase):
     def test_empty_run_triggers_a_cooldown_instead_of_rerunning_every_cycle(self):
         scraper, fake = self.make([])
         asyncio.run(scraper.safe_scrape(NICHE, NICHE_CFG))
-        self.assertEqual(len(fake.starts), 1)
+        self.assertEqual(len(fake.starts), len(ig.RESULT_TYPES))
         asyncio.run(scraper.safe_scrape(NICHE, NICHE_CFG))
-        self.assertEqual(len(fake.starts), 1, "must not start a second run during the cooldown")
+        self.assertEqual(len(fake.starts), len(ig.RESULT_TYPES), "must not start a second run during the cooldown")
         self.assertIn("cooling down", scraper.last_error)
 
     def test_cooldown_ends_and_success_clears_it(self):
@@ -360,7 +369,7 @@ class InstagramScraperTests(unittest.TestCase):
         old = [good_item("OLDOLD001", hours_ago=500)]
         scraper._write_cache(NICHE, [scraper._trim_item(i) for i in old], 0)
         signals = self.run_scrape(scraper)
-        self.assertEqual(len(fake.starts), 1, "should have fetched live instead of serving a dead cache")
+        self.assertEqual(len(fake.starts), len(ig.RESULT_TYPES), "should have fetched live instead of serving a dead cache")
         self.assertEqual([s.provenance for s in signals], ["live"])
 
     def test_diagnose_reports_token_usage_and_a_tiny_run(self):
@@ -386,15 +395,39 @@ class InstagramScraperTests(unittest.TestCase):
 
     # ── reels (the actor's "posts" type returns an image-heavy feed) ─────────
 
-    def test_asks_apify_for_reels_not_posts(self):
+    def test_asks_for_both_reels_and_posts_with_equal_counts(self):
         scraper, fake = self.make([good_item()])
         self.run_scrape(scraper)
-        self.assertEqual(fake.starts[0]["resultsType"], "reels")
+        self.assertEqual([p["resultsType"] for p in fake.starts], ["reels", "posts"])
+        # same hashtags, same number of results each
+        self.assertEqual(fake.starts[0]["directUrls"], fake.starts[1]["directUrls"])
+        self.assertEqual(fake.starts[0]["resultsLimit"], fake.starts[1]["resultsLimit"])
+        self.assertEqual(fake.starts[0]["resultsLimit"] * 2, ig.APIFY_RESULTS_PER_RUN)
+        caps = [r[2]["maxItems"] for r in fake.requests if r[0] == "POST" and r[1].endswith("/runs")]
+        self.assertEqual(caps[0], caps[1])
+
+    def test_a_post_returned_by_both_runs_is_counted_once(self):
+        scraper, fake = self.make([good_item(code="SAMEPOST01")])   # served to both runs
+        sigs = self.run_scrape(scraper)
+        self.assertEqual(len(sigs), 1)
+        self.assertEqual(len(fake.starts), 2)
+
+    def test_posts_run_still_used_when_reels_run_is_empty(self):
+        scraper, fake = self.make([])
+        fake.by_type = {"reels": [], "posts": [good_item(code="POSTONLY01", type="Image")]}
+        sigs = self.run_scrape(scraper)
+        self.assertEqual(len(sigs), 1)
+        self.assertIsNone(scraper.last_error)
+
+    def test_rejected_token_stops_after_the_first_run_and_keeps_its_cooldown(self):
+        scraper, fake = self.make([good_item()], start_status=402)
+        asyncio.run(scraper.safe_scrape(NICHE, NICHE_CFG))
+        self.assertEqual(len(fake.starts), 1, "no point trying the second type")
 
     def test_cache_from_the_old_posts_request_is_not_reused(self):
         scraper, fake = self.make([good_item()])
         self.run_scrape(scraper)                 # real run -> cached as reels
-        self.assertEqual(len(fake.starts), 1)
+        self.assertEqual(len(fake.starts), len(ig.RESULT_TYPES))
         import json
         with open(scraper._cache_file) as f:
             data = json.load(f)
@@ -402,7 +435,7 @@ class InstagramScraperTests(unittest.TestCase):
         with open(scraper._cache_file, "w") as f:
             json.dump(data, f)
         self.run_scrape(scraper)
-        self.assertEqual(len(fake.starts), 2, "stale image-feed cache must trigger a fresh fetch")
+        self.assertEqual(len(fake.starts), 2 * len(ig.RESULT_TYPES), "stale image-feed cache must trigger a fresh fetch")
 
     def test_hidden_like_count_of_minus_one_is_not_negative_engagement(self):
         scraper, _ = self.make([good_item(likesCount=-1, commentsCount=-1, videoViewCount=None,

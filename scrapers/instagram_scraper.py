@@ -73,8 +73,8 @@ APIFY_BASE = "https://api.apify.com/v2"
 # Free plan: ~$5/month platform credits. The actor bills per RESULT, so the real
 # limit is the dollar budget (config.APIFY_MONTHLY_BUDGET_USD); this run cap is a
 # secondary safety net.
-APIFY_MAX_RUNS_PER_MONTH = 50
-APIFY_RESULTS_PER_RUN = 20       # Per hashtag; keep low to save credits
+APIFY_MAX_RUNS_PER_MONTH = 100   # a refresh is now 2 runs (reels + posts); the $ budget is the real guard
+APIFY_RESULTS_PER_RUN = 20       # Per hashtag, split evenly between reels and posts
 APIFY_MAX_HASHTAGS_PER_RUN = 6
 APIFY_POLL_INTERVAL_SECONDS = 10
 APIFY_POLL_ATTEMPTS = 30         # 300s max wait, then the run is aborted
@@ -85,8 +85,11 @@ APIFY_NO_CREDIT_COOLDOWN_HOURS = 24
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APIFY_BUDGET_FILE = os.path.join(_ROOT, ".apify_budget.json")
 CACHE_FILE = os.path.join(_ROOT, ".instagram_cache.json")
-# Apify actor resultsType. Cached runs made with another type are discarded.
-RESULTS_TYPE = "reels"
+# Apify actor resultsType values. One run can only ask for one type, so a refresh
+# is one run per type over the SAME hashtags with the SAME result count each —
+# reels and posts get equal weight. Cached runs made any other way are discarded.
+RESULT_TYPES = ("reels", "posts")
+CACHE_RESULTS_KEY = "+".join(RESULT_TYPES)
 
 # ─── QUERY HASHTAGS ──────────────────────────────────────────────────────────
 # These are search TERMS handed to Apify, not data. Scraped content never comes
@@ -335,8 +338,8 @@ class InstagramScraper(BaseScraper):
     def _fresh_cached_items(self, niche: str) -> Optional[Tuple[List[dict], float]]:
         """Return (items, age_hours) if a cached run is still within the refresh window."""
         entry = self._cache_entry(niche)
-        if entry.get("results_type") != RESULTS_TYPE:
-            return None  # cached before the switch to reels (image-heavy feed)
+        if entry.get("results_type") != CACHE_RESULTS_KEY:
+            return None  # cached by an older request (posts-only or reels-only)
         fetched = entry.get("fetched_at")
         items = entry.get("items")
         if not fetched or not isinstance(items, list) or not items:
@@ -356,7 +359,7 @@ class InstagramScraper(BaseScraper):
             "fetched_at": datetime.now(timezone.utc).isoformat(),
             "items": items,
             "next_offset": next_offset,
-            "results_type": RESULTS_TYPE,
+            "results_type": CACHE_RESULTS_KEY,
         }
         try:
             self._atomic_write_json(self._cache_file, data)
@@ -488,19 +491,19 @@ class InstagramScraper(BaseScraper):
         return batch, (offset + size) % len(all_tags)
 
     @staticmethod
-    def _payload(batch: List[str], results_limit: int = APIFY_RESULTS_PER_RUN) -> dict:
+    def _payload(batch: List[str], results_limit: int, results_type: str) -> dict:
         return {
             "directUrls": [f"https://www.instagram.com/explore/tags/{t}/" for t in batch],
             # "reels" returns the hashtag's top video posts (views included);
             # "posts" returns the page's feed, which is mostly images/carousels.
-            "resultsType": RESULTS_TYPE,
+            "resultsType": results_type,
             "resultsLimit": results_limit,
             "searchType": "hashtag",
             "searchLimit": results_limit,
         }
 
     async def _start_run(self, client: httpx.AsyncClient, batch: List[str], max_items: int,
-                         results_limit: int = APIFY_RESULTS_PER_RUN):
+                         results_limit: int, results_type: str):
         """POST the run. Returns (run_id, dataset_id) or sets self._fetch_error and returns None."""
         try:
             r = await client.post(
@@ -508,7 +511,7 @@ class InstagramScraper(BaseScraper):
                 # maxItems: Apify never charges for more than this many results.
                 # timeout: Apify-side hard stop, so a stuck run can't bill forever.
                 params={"maxItems": max_items, "timeout": APIFY_RUN_TIMEOUT_SECONDS},
-                json=self._payload(batch, results_limit),
+                json=self._payload(batch, results_limit, results_type),
             )
         except Exception as e:
             self._fetch_error = f"could not reach Apify: {e}"
@@ -549,30 +552,59 @@ class InstagramScraper(BaseScraper):
             self._fetch_error = "no hashtags configured"
             return []
 
-        max_items = len(batch) * APIFY_RESULTS_PER_RUN
+        # Equal count per result type, per hashtag.
+        per_type = max(APIFY_RESULTS_PER_RUN // len(RESULT_TYPES), 1)
+        max_items = len(batch) * per_type
         logger.info(
-            f"[Instagram] {niche}: Apify run for #{', #'.join(batch)} "
-            f"(≤{max_items} results ≈ ${self._run_cost_estimate(max_items):.2f})"
+            f"[Instagram] {niche}: Apify runs for #{', #'.join(batch)} — "
+            f"{per_type} {' + '.join(RESULT_TYPES)} per hashtag "
+            f"(≤{max_items * len(RESULT_TYPES)} results ≈ "
+            f"${self._run_cost_estimate(max_items * len(RESULT_TYPES)):.2f})"
         )
-        started = await self._start_run(client, batch, max_items)
-        if not started:
-            logger.error(f"[Instagram] {niche}: {self._fetch_error}")
-            return []
-        run_id, dataset_id = started
-        self._record_apify_run(self._run_cost_estimate(max_items))
 
-        raw_items = await self._poll_apify_results(client, run_id, dataset_id)
-        self._settle_run_cost(self._last_run_usage)
-        items = [self._trim_item(i) for i in raw_items if isinstance(i, dict)]
+        items: List[dict] = []
+        errors: List[str] = []
+        runs_started = 0
+        for results_type in RESULT_TYPES:
+            self._fetch_error = None
+            started = await self._start_run(client, batch, max_items, per_type, results_type)
+            if not started:
+                errors.append(f"{results_type}: {self._fetch_error}")
+                logger.error(f"[Instagram] {niche}: {self._fetch_error}")
+                break  # a rejected token / no credit / missing actor fails the other run too
+            run_id, dataset_id = started
+            runs_started += 1
+            self._record_apify_run(self._run_cost_estimate(max_items))
+
+            raw_items = await self._poll_apify_results(client, run_id, dataset_id)
+            self._settle_run_cost(self._last_run_usage)
+            got = [self._trim_item(i) for i in raw_items if isinstance(i, dict)]
+            # A post can come back from both runs (e.g. a video in the posts feed):
+            # keep the first copy so no post counts twice.
+            seen = {self._post_url(i) or i.get("id") for i in items}
+            got = [i for i in got if (self._post_url(i) or i.get("id")) not in seen]
+            for it in got:
+                it["_requested_as"] = results_type
+            if got:
+                items.extend(got)
+            else:
+                errors.append(
+                    f"{results_type}: run {run_id} returned no items"
+                    + (f" ({self._last_run_message})" if self._last_run_message else "")
+                )
+            if self._fetch_error:
+                errors.append(f"{results_type}: {self._fetch_error}")
+
         if items:
+            self._fetch_error = None
+            for e in errors:
+                logger.warning(f"[Instagram] {niche}: partial result — {e}")
             self._record_success()
             self._write_cache(niche, items, next_offset)
         else:
-            self._fetch_error = self._fetch_error or (
-                f"Apify run {run_id} returned no items"
-                + (f" ({self._last_run_message})" if self._last_run_message else "")
-            )
-            self._record_failure()  # billed or not, don't re-run next cycle
+            self._fetch_error = "; ".join(errors) or "Apify returned no items"
+            if runs_started:  # a rejected start already set its own cooldown
+                self._record_failure()  # billed or not, don't re-run next cycle
         return items
 
     async def _poll_apify_results(
@@ -687,31 +719,37 @@ class InstagramScraper(BaseScraper):
         if not batch:
             return out + [f"✗ no hashtags for niche '{niche}'"]
         batch = batch[:1]
-        out.append(f"→ tiny run: #{batch[0]}, max 5 results")
-        self._fetch_error = None
-        started = await self._start_run(client, batch, 5, results_limit=5)
-        if not started:
-            return out + [f"✗ run did not start: {self._fetch_error}"]
-        run_id, dataset_id = started
-        self._record_apify_run(self._run_cost_estimate(5))
-        raw = await self._poll_apify_results(client, run_id, dataset_id)
-        self._settle_run_cost(self._last_run_usage)
-        out.append(
-            f"{'✓' if raw else '✗'} run {run_id}: {len(raw)} items, "
-            f"cost ${self._last_run_usage if self._last_run_usage is not None else '?'}"
-            + (f", message: {self._last_run_message}" if self._last_run_message else "")
-        )
-        if self._fetch_error:
-            out.append(f"  note: {self._fetch_error}")
-        if raw:
-            first = raw[0]
-            out.append(f"  fields on first item: {sorted(first)[:30]}")
-            out.append(f"  timestamp={first.get('timestamp')!r} type={first.get('type')!r} "
-                       f"likes={first.get('likesCount')!r} views={first.get('videoViewCount') or first.get('videoPlayCount')!r} "
-                       f"url={first.get('url')!r}")
-            signals, stats = self._items_to_signals(
-                [self._trim_item(i) for i in raw if isinstance(i, dict)], niche, "live", 0.0)
-            out.append(f"  mapper: {len(signals)} usable of {len(raw)} (dropped: {stats or 'none'})")
+        out.append(f"→ tiny runs: #{batch[0]}, max 5 results each for: {', '.join(RESULT_TYPES)}")
+        for results_type in RESULT_TYPES:
+            self._fetch_error = None
+            started = await self._start_run(client, batch, 5, 5, results_type)
+            if not started:
+                out.append(f"✗ {results_type} run did not start: {self._fetch_error}")
+                return out
+            run_id, dataset_id = started
+            self._record_apify_run(self._run_cost_estimate(5))
+            raw = await self._poll_apify_results(client, run_id, dataset_id)
+            self._settle_run_cost(self._last_run_usage)
+            out.append(
+                f"{'✓' if raw else '✗'} {results_type}: run {run_id}: {len(raw)} items, "
+                f"cost ${self._last_run_usage if self._last_run_usage is not None else '?'}"
+                + (f", message: {self._last_run_message}" if self._last_run_message else "")
+            )
+            if self._fetch_error:
+                out.append(f"  note: {self._fetch_error}")
+            if raw:
+                kinds: Dict[str, int] = {}
+                for i in raw:
+                    kinds[str(i.get("type"))] = kinds.get(str(i.get("type")), 0) + 1
+                first = raw[0]
+                out.append(f"  item types: {kinds}")
+                out.append(f"  first: timestamp={first.get('timestamp')!r} type={first.get('type')!r} "
+                           f"likes={first.get('likesCount')!r} "
+                           f"views={first.get('videoViewCount') or first.get('videoPlayCount') or first.get('igPlayCount')!r} "
+                           f"url={first.get('url')!r}")
+                signals, stats = self._items_to_signals(
+                    [self._trim_item(i) for i in raw if isinstance(i, dict)], niche, "live", 0.0)
+                out.append(f"  mapper: {len(signals)} usable of {len(raw)} (dropped: {stats or 'none'})")
         return out
 
     # ─── MAPPING + VALIDATION ─────────────────────────────────────────────────

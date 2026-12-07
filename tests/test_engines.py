@@ -765,7 +765,7 @@ class ReportTests(unittest.TestCase):
         self.assertEqual([p["url"] for p in posts][:2], ["https://ig/fast", "https://rd/1"][:1] + [posts[1]["url"]])
         self.assertEqual(posts[0]["url"], "https://ig/fast")
         self.assertEqual(rep["trends"][0]["confirmed_by_search_or_news"], ["News (RSS)"])
-        ig = rep["top_posts"]["instagram_reels"]
+        ig = rep["top_posts"]["instagram_reels:reels"]
         self.assertEqual(ig[0]["url"], "https://ig/lone")
         self.assertFalse(ig[0]["in_a_trend"])
         self.assertEqual(rep["engines"]["twitter"]["status"], "failed")
@@ -807,6 +807,41 @@ class TestReportViewsWeighting(unittest.TestCase):
         now = datetime.now(timezone.utc)
         e = post_entry(sig("reddit_rising", hours_ago=2, score=100, comments=20), now)
         self.assertAlmostEqual(e["per_hour"], 60.0, delta=0.5)
+
+
+class TestReportBalancesReelsAndPosts(unittest.TestCase):
+    def _ig(self, name, kind, likes, views, hours=5):
+        return sig("instagram_reels", hours_ago=hours, title=name, url=f"https://ig/{name}",
+                   score=likes, views=views, comments=5,
+                   raw_data={"owner": name, "content_type": kind})
+
+    def test_top_lists_hold_the_same_number_of_reels_and_posts(self):
+        from pipeline.report import build_report
+        # reels have huge views; without balancing they would take every slot
+        sigs = [self._ig(f"reel{i}", "Video", 500, 1_000_000 + i) for i in range(10)]
+        sigs += [self._ig(f"post{i}", "Image", 300, 0) for i in range(10)]
+        rep = build_report("n", [], sigs, {}, top_per_platform=8, now=NOW)
+        self.assertEqual(len(rep["top_posts"]["instagram_reels:reels"]), 4)
+        self.assertEqual(len(rep["top_posts"]["instagram_reels:posts"]), 4)
+        self.assertTrue(all(e["kind"] == "Reel/video" for e in rep["top_posts"]["instagram_reels:reels"]))
+        self.assertTrue(all(e["kind"] == "Post" for e in rep["top_posts"]["instagram_reels:posts"]))
+
+    def test_trend_shows_both_formats_when_both_exist(self):
+        from pipeline.report import build_report
+        reels = [self._ig(f"reel{i}", "Video", 500, 2_000_000) for i in range(4)]
+        posts = [self._ig(f"post{i}", "Image", 50, 0) for i in range(4)]
+        c = cluster_of(reels + posts, topic="t")
+        rep = build_report("n", [c], reels + posts, {}, posts_per_trend=4, now=NOW)
+        kinds = [p["kind"] for p in rep["trends"][0]["posts"]]
+        self.assertEqual(kinds.count("Reel/video"), 2)
+        self.assertEqual(kinds.count("Post"), 2)
+
+    def test_only_one_format_available_fills_the_list_with_it(self):
+        from pipeline.report import build_report
+        reels = [self._ig(f"reel{i}", "Video", 500, 1_000_000) for i in range(6)]
+        rep = build_report("n", [cluster_of(reels)], reels, {}, posts_per_trend=4, top_per_platform=8, now=NOW)
+        self.assertEqual(len(rep["trends"][0]["posts"]), 4)
+        self.assertNotIn("instagram_reels:posts", rep["top_posts"])
 
 
 if __name__ == "__main__":
