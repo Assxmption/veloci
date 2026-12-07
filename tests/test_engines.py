@@ -794,5 +794,20 @@ class TestNLPLazyModel(unittest.TestCase):
         self.assertIsNone(p._embedder)
 
 
+class TestReportViewsWeighting(unittest.TestCase):
+    def test_views_count_toward_pace_so_a_viral_reel_outranks_a_liked_image(self):
+        from pipeline.report import post_entry
+        now = datetime.now(timezone.utc)
+        reel = sig("instagram_reels", hours_ago=5, score=10, views=785_000)
+        image = sig("instagram_reels", hours_ago=5, score=900, views=0)
+        self.assertGreater(post_entry(reel, now)["per_hour"], post_entry(image, now)["per_hour"])
+
+    def test_zero_views_leaves_pace_unchanged(self):
+        from pipeline.report import post_entry
+        now = datetime.now(timezone.utc)
+        e = post_entry(sig("reddit_rising", hours_ago=2, score=100, comments=20), now)
+        self.assertAlmostEqual(e["per_hour"], 60.0, delta=0.5)
+
+
 if __name__ == "__main__":
     unittest.main()

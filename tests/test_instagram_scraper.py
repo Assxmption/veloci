@@ -384,6 +384,53 @@ class InstagramScraperTests(unittest.TestCase):
         with open(scraper._cache_file) as f:
             self.assertNotIn("private_person", f.read())
 
+    # ── reels (the actor's "posts" type returns an image-heavy feed) ─────────
+
+    def test_asks_apify_for_reels_not_posts(self):
+        scraper, fake = self.make([good_item()])
+        self.run_scrape(scraper)
+        self.assertEqual(fake.starts[0]["resultsType"], "reels")
+
+    def test_cache_from_the_old_posts_request_is_not_reused(self):
+        scraper, fake = self.make([good_item()])
+        self.run_scrape(scraper)                 # real run -> cached as reels
+        self.assertEqual(len(fake.starts), 1)
+        import json
+        with open(scraper._cache_file) as f:
+            data = json.load(f)
+        data["niches"][NICHE]["results_type"] = "posts"   # what the old code wrote
+        with open(scraper._cache_file, "w") as f:
+            json.dump(data, f)
+        self.run_scrape(scraper)
+        self.assertEqual(len(fake.starts), 2, "stale image-feed cache must trigger a fresh fetch")
+
+    def test_hidden_like_count_of_minus_one_is_not_negative_engagement(self):
+        scraper, _ = self.make([good_item(likesCount=-1, commentsCount=-1, videoViewCount=None,
+                                          videoPlayCount=500_000)])
+        sigs = self.run_scrape(scraper)
+        self.assertEqual(len(sigs), 1)
+        self.assertEqual(sigs[0].score, 0)
+        self.assertEqual(sigs[0].comments, 0)
+        self.assertEqual(sigs[0].views, 500_000)   # reels report plays as videoPlayCount
+
+    def test_reel_a_few_days_old_is_kept_with_the_seven_day_window(self):
+        scraper, _ = self.make([good_item(hours_ago=100)], max_post_age_hours=168)
+        self.assertEqual(len(self.run_scrape(scraper)), 1)
+        scraper, _ = self.make([good_item(hours_ago=100)], max_post_age_hours=72)
+        self.assertEqual(len(self.run_scrape(scraper)), 0)
+
+    def test_default_window_is_seven_days(self):
+        import config
+        self.assertEqual(config.INSTAGRAM_MAX_POST_AGE_HOURS, 168)
+        self.assertEqual(config.PLATFORM_MAX_AGE_HOURS["instagram_reels"], 168)
+
+    def test_reel_play_and_share_counts_are_used(self):
+        scraper, _ = self.make([good_item(videoViewCount=None, videoPlayCount=None,
+                                          igPlayCount=321_000, sharesCount=77)])
+        sig = self.run_scrape(scraper)[0]
+        self.assertEqual(sig.views, 321_000)
+        self.assertEqual(sig.shares, 77)
+
 
 if __name__ == "__main__":
     unittest.main()

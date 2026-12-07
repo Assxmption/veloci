@@ -85,6 +85,8 @@ APIFY_NO_CREDIT_COOLDOWN_HOURS = 24
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APIFY_BUDGET_FILE = os.path.join(_ROOT, ".apify_budget.json")
 CACHE_FILE = os.path.join(_ROOT, ".instagram_cache.json")
+# Apify actor resultsType. Cached runs made with another type are discarded.
+RESULTS_TYPE = "reels"
 
 # ─── QUERY HASHTAGS ──────────────────────────────────────────────────────────
 # These are search TERMS handed to Apify, not data. Scraped content never comes
@@ -139,7 +141,7 @@ _SHORTCODE_RE = re.compile(r"^[A-Za-z0-9_-]{6,}$")
 _KEEP_FIELDS = (
     "caption", "alt", "url", "shortCode", "id", "type",
     "likesCount", "commentsCount", "videoViewCount", "videoPlayCount",
-    "viewCount", "likes", "comments", "views", "hashtags",
+    "viewCount", "igPlayCount", "sharesCount", "likes", "comments", "views", "hashtags",
     "timestamp", "takenAtTimestamp", "date", "createdAt",
     "ownerUsername", "ownerId", "audioUrl",
 )
@@ -333,6 +335,8 @@ class InstagramScraper(BaseScraper):
     def _fresh_cached_items(self, niche: str) -> Optional[Tuple[List[dict], float]]:
         """Return (items, age_hours) if a cached run is still within the refresh window."""
         entry = self._cache_entry(niche)
+        if entry.get("results_type") != RESULTS_TYPE:
+            return None  # cached before the switch to reels (image-heavy feed)
         fetched = entry.get("fetched_at")
         items = entry.get("items")
         if not fetched or not isinstance(items, list) or not items:
@@ -352,6 +356,7 @@ class InstagramScraper(BaseScraper):
             "fetched_at": datetime.now(timezone.utc).isoformat(),
             "items": items,
             "next_offset": next_offset,
+            "results_type": RESULTS_TYPE,
         }
         try:
             self._atomic_write_json(self._cache_file, data)
@@ -486,7 +491,9 @@ class InstagramScraper(BaseScraper):
     def _payload(batch: List[str], results_limit: int = APIFY_RESULTS_PER_RUN) -> dict:
         return {
             "directUrls": [f"https://www.instagram.com/explore/tags/{t}/" for t in batch],
-            "resultsType": "posts",
+            # "reels" returns the hashtag's top video posts (views included);
+            # "posts" returns the page's feed, which is mostly images/carousels.
+            "resultsType": RESULTS_TYPE,
             "resultsLimit": results_limit,
             "searchType": "hashtag",
             "searchLimit": results_limit,
@@ -836,10 +843,12 @@ class InstagramScraper(BaseScraper):
                 if len(t) >= 3 and t not in INSTA_NOISE_TAGS
             ]
 
-        likes = int(item.get("likesCount", 0) or item.get("likes", 0) or 0)
-        comments = int(item.get("commentsCount", 0) or item.get("comments", 0) or 0)
+        # Instagram reports hidden like counts as -1 -> treat as unknown (0).
+        likes = max(int(item.get("likesCount", 0) or item.get("likes", 0) or 0), 0)
+        comments = max(int(item.get("commentsCount", 0) or item.get("comments", 0) or 0), 0)
         views = int(
             item.get("videoViewCount", 0) or item.get("videoPlayCount", 0)
+            or item.get("igPlayCount", 0)
             or item.get("viewCount", 0) or item.get("views", 0) or 0
         )
         return {
@@ -850,6 +859,7 @@ class InstagramScraper(BaseScraper):
             "trusted_tags": trusted_tags,
             "quality": round(quality, 3),
             "likes": likes, "comments": comments, "views": views,
+            "shares": max(int(item.get("sharesCount", 0) or 0), 0),
             "engagement": likes + comments * 5 + views * 0.01,
         }
 
@@ -895,6 +905,7 @@ class InstagramScraper(BaseScraper):
             keywords=keywords[:12],
             score=c["likes"],
             views=c["views"],
+            shares=c["shares"],
             comments=c["comments"],
             published_at=c["published_at"],
             niche=niche,

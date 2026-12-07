@@ -336,10 +336,13 @@ APIFY_PRICE_PER_RESULT_USD     = float(os.getenv("APIFY_PRICE_PER_RESULT_USD", "
 # After a run that failed or returned nothing (billed or not), wait this long
 # before trying again instead of burning credit every 30-minute cycle.
 INSTAGRAM_FAILURE_COOLDOWN_HOURS = 6
-# Hashtag pages surface a mix of recent and older popular posts, so Instagram
-# gets a wider freshness window than the global 24h. Tighten once you've seen
-# real post ages in the "dropped: stale" log line.
-INSTAGRAM_MAX_POST_AGE_HOURS = 72
+# The actor returns a hashtag's TOP reels, which are typically 2-9 days old
+# (checked live), so Instagram gets a 7-day window instead of the global 24h.
+# Old reels aren't mistaken for "trending now": the report ranks by
+# interactions+views per hour since posting, so a fast-growing recent reel
+# outranks a bigger old one. Tighten once you've seen real ages in the
+# "dropped: stale" log line.
+INSTAGRAM_MAX_POST_AGE_HOURS = 168
 
 # Caption/hashtag noise filters (all uncalibrated — tune on real Apify output).
 INSTAGRAM_MAX_TRUSTED_HASHTAGS    = 8     # More tags than this = stuffing; its hashtags are ignored

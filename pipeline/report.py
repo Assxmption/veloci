@@ -64,7 +64,9 @@ def post_entry(signal, now: Optional[datetime] = None) -> dict:
     """One trending item, flattened for display/JSON."""
     now = now or datetime.now(timezone.utc)
     age = _age_hours(signal, now)
-    interactions = signal.score + signal.comments + signal.shares
+    # Views count 1/100th of an interaction (same weighting the Instagram
+    # scraper uses), so a reel with few likes but huge plays still ranks.
+    interactions = signal.score + signal.comments + signal.shares + signal.views * 0.01
     return {
         "platform": signal.platform,
         "platform_label": PLATFORM_LABELS.get(signal.platform, signal.platform),
@@ -78,8 +80,8 @@ def post_entry(signal, now: Optional[datetime] = None) -> dict:
         "comments": signal.comments,
         "shares": signal.shares,
         "age_hours": round(age, 1) if age is not None else None,
-        # Interactions per hour since posting (age floored at 1h so a brand-new
-        # post with 3 likes doesn't outrank an established one).
+        # Weighted interactions per hour since posting (age floored at 1h so a
+        # brand-new post with 3 likes doesn't outrank an established one).
         "per_hour": round(interactions / max(age, 1.0), 1) if age is not None else None,
         "quality": round(signal.quality, 2),
         "provenance": signal.provenance,
