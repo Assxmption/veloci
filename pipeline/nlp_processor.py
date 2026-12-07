@@ -39,11 +39,14 @@ from typing import List, Optional, Dict, Tuple
 
 import numpy as np
 from loguru import logger
-from sentence_transformers import SentenceTransformer
 from sklearn.cluster import DBSCAN
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
+
+# Imported on first use (see NLPProcessor._get_embedder): importing it pulls in
+# torch/transformers, which must not break --health / --instagram-check.
+SentenceTransformer = None
 
 from config import (
     EMBEDDING_MODEL, CLUSTERING_EPS, CLUSTERING_MIN_SAMPLES,
@@ -204,6 +207,17 @@ class NLPProcessor:
 
     def _get_embedder(self):
         if self._embedder is None:
+            global SentenceTransformer
+            if SentenceTransformer is None:
+                try:
+                    from sentence_transformers import SentenceTransformer as _ST
+                except Exception as e:
+                    raise RuntimeError(
+                        "sentence-transformers/torch could not be imported "
+                        f"({type(e).__name__}: {e}). Fix: in a fresh virtualenv run "
+                        "'pip install -r requirements.txt' (needs torch>=2.6)."
+                    ) from e
+                SentenceTransformer = _ST
             logger.info(f"[NLP] Loading embedding model: {EMBEDDING_MODEL}")
             self._embedder = SentenceTransformer(EMBEDDING_MODEL)
         return self._embedder

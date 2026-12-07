@@ -17,6 +17,7 @@ httpx>=0.25.0                 # Instagram Apify + GDELT HTTP client
 aiohttp>=3.9.0                # Async HTTP (Reddit, RSS)
 
 # ── NLP & ML ─────────────────────────────────────────────
+torch>=2.6                     # needed by recent transformers; older torch breaks the import
 sentence-transformers>=2.5.0  # Semantic embeddings (all-MiniLM-L6-v2)
 scikit-learn>=1.3.0           # DBSCAN clustering, TF-IDF
 spacy>=3.7.0                  # Named entity recognition
