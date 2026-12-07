@@ -699,6 +699,8 @@ def make_aggregator(scrapers):
     a.ranker = TrendRanker()
     a._previous_clusters = {}
     a.last_signals = {}
+    a.last_established = {}
+    a.last_relevant_urls = {}
     a.scraper_status = {}
     return a
 
@@ -842,6 +844,144 @@ class TestReportBalancesReelsAndPosts(unittest.TestCase):
         rep = build_report("n", [cluster_of(reels)], reels, {}, posts_per_trend=4, top_per_platform=8, now=NOW)
         self.assertEqual(len(rep["trends"][0]["posts"]), 4)
         self.assertNotIn("instagram_reels:posts", rep["top_posts"])
+
+
+class TestSpacyOptional(unittest.TestCase):
+    def test_missing_spacy_package_or_model_does_not_crash_entity_extraction(self):
+        import builtins
+        from pipeline.nlp_processor import NLPProcessor
+        p = NLPProcessor()
+        real_import = builtins.__import__
+
+        def no_spacy(name, *a, **k):
+            if name == "spacy":
+                raise ImportError("No module named 'spacy'")
+            return real_import(name, *a, **k)
+
+        builtins.__import__ = no_spacy
+        try:
+            self.assertEqual(p._extract_entities("Narendra Modi in Delhi"), [])
+            self.assertEqual(p._extract_entities("again"), [])   # remembered, no re-import
+        finally:
+            builtins.__import__ = real_import
+        self.assertTrue(p._spacy_unavailable)
+
+
+class _FakeEmbedder:
+    """'seat' texts point one way, everything else the other (unit vectors)."""
+    def encode(self, texts, **kw):
+        import numpy as np
+        return np.array([[1.0, 0.0] if "seat" in t.lower() else [0.0, 1.0] for t in texts])
+
+
+class TestSignalRelevance(unittest.TestCase):
+    def _nlp(self):
+        from pipeline.nlp_processor import NLPProcessor
+        p = NLPProcessor()
+        p._embedder = _FakeEmbedder()
+        return p
+
+    def _niche(self, **cfg):
+        import config
+        from unittest import mock
+        return mock.patch.dict(config.NICHES, {"t": cfg}, clear=False), mock.patch.dict(
+            "pipeline.nlp_processor.NICHES", {"t": cfg}, clear=False)
+
+    def _run(self, signals, clusters=None, **cfg):
+        a, b = self._niche(**cfg)
+        with a, b:
+            return self._nlp().signal_relevance(signals, "t", clusters)
+
+    def test_niche_without_opt_in_is_not_filtered(self):
+        self.assertIsNone(self._run([sig(title="anything")]))
+
+    def test_keyword_phrase_and_cluster_member_are_on_topic_others_are_not(self):
+        kw = sig(title="Delimitation explained", url="https://kw")
+        near = sig(title="seat sharing worries", url="https://near")
+        member = sig(title="unrelated words", url="https://member")
+        far = sig(title="cricket final tonight", url="https://far")
+        got = self._run([kw, near, member, far], clusters=[cluster_of([member])],
+                        relevance_phrases=["seat redistribution"],
+                        relevance_keywords=["delimitation"])
+        self.assertEqual(got, {"https://kw", "https://near", "https://member"})
+
+    def test_a_tag_pasted_under_an_unrelated_post_is_not_evidence(self):
+        stuffed = sig(title="Is POK going to be reclaimed? [Delimitation, politics, trending, fyp]",
+                      url="https://stuffed")
+        hashtag = sig(title="cricket final #delimitation", url="https://hash")
+        real = sig(title="Delimitation will cut southern seats", url="https://real")
+        got = self._run([stuffed, hashtag, real], relevance_phrases=["seat redistribution"],
+                        relevance_keywords=["delimitation"])
+        self.assertEqual(got, {"https://real"})
+
+    def test_similarity_below_threshold_is_off_topic(self):
+        import numpy as np
+        nlp = self._nlp()
+        # half-way between the two axes: cosine 0.707 with the phrase -> keep;
+        # raise the bar above that and it must drop (mutation check on the threshold).
+        nlp._embedder.encode = lambda texts, **kw: np.array(
+            [[1.0, 0.0] if i == 0 and len(texts) == 1 and texts[0].startswith("seat") else [0.7071, 0.7071]
+             for i, _ in enumerate(texts)])
+        a, b = self._niche(relevance_phrases=["seat redistribution"], relevance_keywords=[])
+        post = sig(title="meh", url="https://half")
+        with a, b:
+            self.assertEqual(nlp.signal_relevance([post], "t"), {"https://half"})
+            with __import__("unittest").mock.patch("pipeline.nlp_processor.RELEVANCE_MIN_SIMILARITY", 0.8):
+                self.assertEqual(nlp.signal_relevance([post], "t"), set())
+
+    def test_report_hides_off_topic_posts_and_says_how_many(self):
+        from pipeline.report import build_report, render_markdown
+        on = sig("instagram_reels", hours_ago=4, title="on", url="https://on", score=50,
+                 raw_data={"owner": "a", "content_type": "Video"})
+        off = sig("instagram_reels", hours_ago=4, title="off", url="https://off", score=900,
+                  raw_data={"owner": "b", "content_type": "Video"})
+        rep = build_report("n", [], [on, off], {}, now=NOW, relevant_urls={"https://on"})
+        urls = [e["url"] for v in rep["top_posts"].values() for e in v]
+        self.assertEqual(urls, ["https://on"])
+        self.assertEqual(rep["off_topic_posts_hidden"], 1)
+        self.assertIn("1 collected posts were judged off-topic", render_markdown(rep))
+        # no filter -> nothing hidden
+        rep2 = build_report("n", [], [on, off], {}, now=NOW)
+        self.assertEqual(rep2["off_topic_posts_hidden"], 0)
+        self.assertEqual(sum(len(v) for v in rep2["top_posts"].values()), 2)
+
+
+@unittest.skipUnless(HAVE_DEPS, "dependencies not installed")
+class TestEstablishedTopics(unittest.TestCase):
+    def setUp(self):
+        from pipeline.ranker import TrendRanker
+        self.r = TrendRanker()
+
+    def _c(self, n_authors=4, n_signals=4, engagement=0.8, composite=0.2):
+        srcs = [sig("instagram_reels", hours_ago=30, raw_data={"owner": f"acct{i % n_authors}"})
+                for i in range(n_signals)]
+        return cluster_of(srcs, composite_score=composite, engagement_potential=engagement)
+
+    def test_big_but_slow_topic_is_established_and_never_a_trend(self):
+        c = self._c()
+        got = self.r.select_established([c], trends=[])
+        self.assertEqual(got, [c])
+        self.assertEqual(c.tier, "established")
+
+    def test_each_requirement_is_enforced(self):
+        self.assertEqual(self.r.select_established([self._c(n_authors=2)], []), [])
+        self.assertEqual(self.r.select_established([self._c(n_signals=2, n_authors=2)], []), [])
+        self.assertEqual(self.r.select_established([self._c(engagement=0.3)], []), [])
+
+    def test_real_trends_are_not_duplicated_here(self):
+        trend = self._c(composite=0.5)
+        self.assertEqual(self.r.select_established([trend], trends=[trend]), [])
+        self.assertEqual(self.r.select_established([trend], trends=[]), [])  # above the bar anyway
+
+    def test_report_has_a_separate_established_section(self):
+        from pipeline.report import build_report, render_markdown
+        c = self._c()
+        rep = build_report("n", [], list(c.sources), {}, now=NOW, established=[c])
+        self.assertEqual(len(rep["established"]), 1)
+        md = render_markdown(rep)
+        self.assertIn("## Established topics", md)
+        self.assertIn("## Trends", md)
+        self.assertNotIn("## Established topics", render_markdown(build_report("n", [], [], {}, now=NOW)))
 
 
 if __name__ == "__main__":

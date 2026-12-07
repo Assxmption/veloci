@@ -348,6 +348,8 @@ async def show_trending(niche: str, output_dir: str = "output") -> None:
         trends,
         aggregator.last_signals.get(niche, []),
         aggregator.scraper_status,
+        established=aggregator.last_established.get(niche, []),
+        relevant_urls=aggregator.last_relevant_urls.get(niche),
     )
     markdown = render_markdown(report)
     print("\n" + markdown)

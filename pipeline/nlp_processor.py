@@ -50,7 +50,7 @@ SentenceTransformer = None
 
 from config import (
     EMBEDDING_MODEL, CLUSTERING_EPS, CLUSTERING_MIN_SAMPLES,
-    MAX_KEYWORDS_PER_TREND, NICHES
+    MAX_KEYWORDS_PER_TREND, NICHES, RELEVANCE_MIN_SIMILARITY,
 )
 from scrapers.base import RawSignal
 
@@ -223,14 +223,21 @@ class NLPProcessor:
         return self._embedder
 
     def _get_spacy(self):
-        """Lazy-load spaCy (larger model) on first use."""
-        if self._spacy is None:
-            import spacy
+        """Lazy-load spaCy on first use. Returns None (and remembers it) when the
+        package or its English model is missing, so entity extraction is skipped
+        instead of crashing the cycle."""
+        if self._spacy is None and not getattr(self, "_spacy_unavailable", False):
             try:
+                import spacy
                 self._spacy = spacy.load("en_core_web_sm")
+            except ImportError:
+                logger.warning("[NLP] spaCy is not installed — skipping entity extraction. "
+                               "Fix: pip install -r requirements.txt")
+                self._spacy_unavailable = True
             except OSError:
-                logger.warning("[NLP] spaCy model not found. Run: python -m spacy download en_core_web_sm")
-                self._spacy = None
+                logger.warning("[NLP] spaCy model not found — skipping entity extraction. "
+                               "Run: python -m spacy download en_core_web_sm")
+                self._spacy_unavailable = True
         return self._spacy
 
     def process(
@@ -933,6 +940,66 @@ class NLPProcessor:
         sims = np.dot(existing, cluster_embedding)
         max_sim = float(np.max(sims))
         return max(0.0, 1.0 - max_sim)
+
+    # ─── TOPIC RELEVANCE ──────────────────────────────────────────────────────
+
+    def signal_relevance(
+        self,
+        signals: List[RawSignal],
+        niche: str,
+        clusters: Optional[List[TrendCluster]] = None,
+    ) -> Optional[set]:
+        """
+        URLs of the signals that are on-topic for the niche, or None when the
+        niche has not opted in (no relevance_phrases / relevance_keywords).
+
+        A signal is on-topic if ANY of these holds:
+          - it is in one of `clusters` (already screened against the niche);
+          - its text contains a relevance_keyword (unambiguous niche words);
+          - its embedding is >= RELEVANCE_MIN_SIMILARITY close to a
+            relevance_phrase (phrases may be in several languages).
+        Used only to keep off-topic posts out of the "fastest-growing" lists.
+        """
+        cfg = NICHES.get(niche, {})
+        phrases = [p for p in cfg.get("relevance_phrases", []) if p.strip()]
+        keywords = [k.lower() for k in cfg.get("relevance_keywords", []) if k.strip()]
+        if not phrases and not keywords:
+            return None
+
+        # Judge the caption itself. Hashtags and "[tag, tag, tag]" lists are
+        # excluded: a trending tag pasted under an unrelated reel (e.g. a POK
+        # reel tagged "Delimitation") is not evidence the post is about it.
+        def caption(sig: RawSignal) -> str:
+            from scrapers.post_quality import strip_markup
+            text = re.sub(r"\[[^\]]*(?:,[^\]]*){2,}\]", " ", sig.full_text)
+            return strip_markup(text)
+
+        relevant: set = set()
+        for c in clusters or []:
+            relevant.update(s.url for s in c.sources if s.url)
+
+        pending = []
+        for s in signals:
+            if not s.url or s.url in relevant:
+                continue
+            text = caption(s).lower()
+            if any(k in text for k in keywords):
+                relevant.add(s.url)
+            elif text.strip():
+                pending.append(s)
+
+        if pending and phrases:
+            embedder = self._get_embedder()
+            phrase_vecs = embedder.encode(phrases, normalize_embeddings=True,
+                                          show_progress_bar=False)
+            vecs = embedder.encode([caption(s) for s in pending],
+                                   batch_size=64, normalize_embeddings=True,
+                                   show_progress_bar=False)
+            best = (vecs @ phrase_vecs.T).max(axis=1)
+            for s, sim in zip(pending, best):
+                if float(sim) >= RELEVANCE_MIN_SIMILARITY:
+                    relevant.add(s.url)
+        return relevant
 
     # ─── NICHE SCREENING ──────────────────────────────────────────────────────
 

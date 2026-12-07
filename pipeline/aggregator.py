@@ -71,6 +71,10 @@ class TrendAggregator:
         # each niche — lets reports list individual trending posts/reels even
         # when they didn't land in a multi-source cluster.
         self.last_signals: Dict[str, List[RawSignal]] = {}
+        # Per niche: big-but-not-accelerating topics, and URLs of on-topic posts
+        # (None = the niche has no relevance filter configured).
+        self.last_established: Dict[str, list] = {}
+        self.last_relevant_urls: Dict[str, Optional[set]] = {}
         # Per-engine outcome of the most recent cycle: {engine: {"signals": n,
         # "error": str|None, "skipped": bool}} — so reports can say which
         # engines delivered and which didn't, instead of hiding failures.
@@ -158,6 +162,9 @@ class TrendAggregator:
             clusters,
             historical_clusters=self._previous_clusters.get(niche, []),
         )
+
+        self.last_established[niche] = self.ranker.select_established(clusters, ranked)
+        self.last_relevant_urls[niche] = self.nlp.signal_relevance(signals, niche, clusters)
 
         # 6. Remember this niche's trends for next cycle's growth comparison
         self._previous_clusters[niche] = ranked

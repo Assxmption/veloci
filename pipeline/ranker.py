@@ -37,6 +37,7 @@ from config import (
     MIN_COMPOSITE_SCORE, MAX_TRENDS_PER_NICHE,
     INSTAGRAM_MIN_CONFIRMING_ACCOUNTS, INSTAGRAM_MIN_POST_QUALITY,
     INSTAGRAM_MIN_RELEVANCE,
+    ESTABLISHED_MIN_AUTHORS, ESTABLISHED_MIN_SIGNALS, ESTABLISHED_MIN_ENGAGEMENT,
 )
 from pipeline.nlp_processor import TrendCluster
 from scrapers.post_quality import confirming_accounts
@@ -88,6 +89,38 @@ class TrendRanker:
             f"Top score: {valid[0].composite_score:.3f}" if valid else ""
         )
         return valid[:top_n]
+
+    def select_established(
+        self,
+        clusters: List[TrendCluster],
+        trends: List[TrendCluster],
+        top_n: int = MAX_TRENDS_PER_NICHE,
+    ) -> List[TrendCluster]:
+        """
+        Topics that are big but not accelerating: scored clusters that did NOT
+        become trends, yet have several independent authors, several posts and
+        high engagement. Reported separately ("established"), never given a
+        trend tier, never fed to script generation.
+
+        Call after rank(), which scores every cluster in place.
+        """
+        taken = {id(c) for c in trends}
+        found = []
+        for c in clusters:
+            if id(c) in taken or c.composite_score >= MIN_COMPOSITE_SCORE:
+                continue
+            authors = {
+                str(s.raw_data.get("owner") or s.raw_data.get("channel")
+                    or s.raw_data.get("author") or s.source_id)
+                for s in c.sources
+            }
+            if (len(c.sources) >= ESTABLISHED_MIN_SIGNALS
+                    and len(authors) >= ESTABLISHED_MIN_AUTHORS
+                    and c.engagement_potential >= ESTABLISHED_MIN_ENGAGEMENT):
+                c.tier = "established"
+                found.append(c)
+        found.sort(key=lambda c: c.engagement_potential, reverse=True)
+        return found[:top_n]
 
     def _score_cluster(
         self,

@@ -135,10 +135,18 @@ def build_report(
     posts_per_trend: int = 5,
     top_per_platform: int = 8,
     now: Optional[datetime] = None,
+    established: Optional[Iterable] = None,
+    relevant_urls: Optional[set] = None,
 ) -> dict:
     now = now or datetime.now(timezone.utc)
     clusters = list(clusters)
     signals = list(signals)
+    # None = no topic filter; otherwise only on-topic posts reach the top lists.
+    off_topic = 0
+    if relevant_urls is not None:
+        kept = [s for s in signals if s.url in relevant_urls]
+        off_topic = len(signals) - len(kept)
+        signals = kept
 
     in_trend_urls = {s.url for c in clusters for s in c.sources if s.url}
 
@@ -158,6 +166,19 @@ def build_report(
             "signal_count": len(c.sources),
             "velocity": round(c.velocity_score, 2),
             "cross_platform": round(c.cross_platform_score, 2),
+            "posts": _pick_balanced(posts, posts_per_trend),
+        })
+
+    established_out = []
+    for c in established or []:
+        posts = [post_entry(s, now) for s in c.sources if s.platform in POST_PLATFORMS]
+        established_out.append({
+            "topic": c.topic,
+            "keywords": list(c.keywords[:6]),
+            "platforms": sorted({PLATFORM_LABELS.get(p, p) for p in c.platforms}),
+            "signal_count": len(c.sources),
+            "engagement": round(c.engagement_potential, 2),
+            "velocity": round(c.velocity_score, 2),
             "posts": _pick_balanced(posts, posts_per_trend),
         })
 
@@ -193,6 +214,8 @@ def build_report(
         "total_signals": len(signals),
         "engines": engines,
         "trends": trends,
+        "established": established_out,
+        "off_topic_posts_hidden": off_topic,
         "top_posts": top_posts,
     }
 
@@ -249,6 +272,16 @@ def render_markdown(report: dict) -> str:
         out.extend(_post_line(p) for p in t["posts"]) if t["posts"] else out.append("(no individual posts — confirmed by search/news only)")
         out.append("")
 
+    if report.get("established"):
+        out.append("## Established topics (large, but not accelerating right now)")
+        out.append("_Not trends: several accounts and high engagement, but no recent surge._\n")
+        for t in report["established"]:
+            out.append(f"### {t['topic']}")
+            out.append(f"Keywords: {', '.join(t['keywords']) or '-'} · Platforms: {', '.join(t['platforms'])} "
+                       f"· {t['signal_count']} signals · engagement {t['engagement']} · velocity {t['velocity']}")
+            out.extend(_post_line(p) for p in t["posts"])
+            out.append("")
+
     out.append("## Fastest-growing posts per platform (live, not only those in a trend)")
     if not report["top_posts"]:
         out.append("None — no platform returned dated posts this cycle.")
@@ -257,4 +290,7 @@ def render_markdown(report: dict) -> str:
         for e in entries:
             tag = "" if e.get("in_a_trend") else "  _(not part of a multi-source trend)_"
             out.append(_post_line(e) + tag)
+    if report.get("off_topic_posts_hidden"):
+        out.append(f"\n_{report['off_topic_posts_hidden']} collected posts were judged off-topic "
+                   f"for this niche and left out of the lists above._")
     return "\n".join(out) + "\n"

@@ -244,10 +244,40 @@ NICHES: dict = {
             "lok sabha", "census", "women's reservation", "parliament",
             "north-south", "southern states", "representation",
         ],
+        # Opt-in topic filter for the "fastest-growing posts" lists. A post counts
+        # as on-topic if it is in a kept trend cluster, contains one of
+        # relevance_keywords (unambiguous words only), or is at least
+        # RELEVANCE_MIN_SIMILARITY close in meaning to a relevance_phrase.
+        # Phrases are written in the languages the posts use, because the
+        # multilingual embedder scores a native-language phrase far closer to a
+        # native-language post than an English one. Niches without these keys
+        # are not filtered.
+        "relevance_phrases": [
+            "delimitation of Lok Sabha constituencies and seat redistribution",
+            "southern states losing parliament seats after delimitation",
+            "परिसीमन लोकसभा सीटें दक्षिण भारत",
+            "డీలిమిటేషన్ లోక్ సభ స్థానాలు దక్షిణ రాష్ట్రాలు",
+            "தொகுதி மறுவரையறை மக்களவை இடங்கள் தென் மாநிலங்கள்",
+        ],
+        "relevance_keywords": [
+            "delimitation", "परिसीमन", "డీలిమిటేషన్", "தொகுதி மறுவரையறை",
+            "seat redistribution", "lok sabha seats",
+        ],
         "rss_feeds": [],  # GLOBAL_RSS_FEEDS already carries the major Indian outlets
         "posting_windows_utc": ["02:30", "07:30", "12:30", "15:30"],
     },
 }
+
+# Minimum cosine similarity between a post and a niche's relevance_phrases for
+# the post to count as on-topic (uncalibrated; 0.5 separated on-topic from
+# off-topic in a first multilingual sample).
+RELEVANCE_MIN_SIMILARITY = 0.5
+
+# "Established" topics: clusters too big to ignore that are not accelerating, so
+# they fail the trend score. Reported separately, never mixed into trends.
+ESTABLISHED_MIN_AUTHORS = 3
+ESTABLISHED_MIN_SIGNALS = 3
+ESTABLISHED_MIN_ENGAGEMENT = 0.6
 
 # ─── PIPELINE SETTINGS ────────────────────────────────────────────────────────
 SCRAPE_INTERVAL_MINUTES   = 30    # Full scrape cycle frequency
