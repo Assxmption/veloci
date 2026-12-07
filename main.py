@@ -386,9 +386,32 @@ async def main():
                              "reels/posts behind each trend (saved to output/)")
     parser.add_argument("--instagram-check", action="store_true",
                         help="Check the Apify token/usage; with --niche also do one tiny real run (~$0.01)")
+    parser.add_argument("--transcript", metavar="YOUTUBE_URL_OR_ID",
+                        help="Print title/channel/views and subtitle text for one YouTube video (yt-dlp, no login)")
+    parser.add_argument("--read-url", metavar="URL",
+                        help="Fetch one PUBLIC web page as plain text (direct fetch, private/local addresses refused)")
     parser.add_argument("--status", action="store_true",
                         help="Show per-scraper health status table")
     args = parser.parse_args()
+
+    # Stand-alone reader commands: no database, no scrapers, no keys.
+    if args.transcript or args.read_url:
+        from safety.secrets import scrub_secrets
+        try:
+            if args.transcript:
+                from scrapers.youtube_transcript import read_video
+                info = read_video(args.transcript)
+                print(f"{info['title']}  —  {info['channel']}  ({info['views']} views, {info['upload_date']})")
+                print(f"{info['url']}\n")
+                print(info["transcript"] or "(no captions found in the requested languages)")
+            else:
+                from safety.fetch import fetch_public_text
+                page = fetch_public_text(args.read_url)
+                print(f"{page['title']}\n{page['url']}\n\n{page['text']}")
+        except Exception as e:  # noqa: BLE001 - show a clean, secret-free message
+            print(f"✗ {scrub_secrets(e)}", file=sys.stderr)
+            sys.exit(1)
+        return
 
     # Connect DB
     await db.connect()

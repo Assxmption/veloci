@@ -437,3 +437,14 @@ Built as part of autonomous UGC systems research · Sem 6, 2026
 *"The best time to post was yesterday. The second best time is right now — if you know what to post."*
 
 </div>
+
+## Safe readers (`--transcript`, `--read-url`)
+
+```bash
+python main.py --transcript <youtube-url-or-id>   # title, channel, views + subtitle text (yt-dlp, no login)
+python main.py --read-url https://example.com/a    # one public page as plain text
+```
+Private/local addresses, look-alike hosts and non-http(s) URLs are refused, output is
+scrubbed of secrets, and no cookies or API keys are passed to `yt-dlp`. See
+`docs/SECURITY_REVIEW_agent_reach.md` for what was reviewed and why we do not install
+third-party browser-driving tools.

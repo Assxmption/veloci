@@ -34,3 +34,8 @@ python-dotenv>=1.0.0          # .env file support
 
 # ── Utilities ────────────────────────────────────────────
 loguru>=0.7.0                 # Structured logging
+# YouTube subtitles/metadata (--transcript). Exact pin, NO extras: the optional 'default'
+# extra also pulls a JavaScript challenge solver, which we deliberately leave out.
+# Reviewed wheel sha256 (yt_dlp-2026.12.6-py3-none-any.whl):
+#   68889fa4cd4a5fc89487cd0c53bb7e33ec1ec8213df249604a6a6bb7adde1992
+yt-dlp==2026.12.6
